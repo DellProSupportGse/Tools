@@ -319,7 +319,7 @@ Use this workflow to collect SDDC diagnostic information when the target environ
 1. Copy the contents of the **SDDC Powershell (PS1) file**:  
    [https://raw.githubusercontent.com/TommyPaulkDell/source/refs/heads/main/GetDellSDDC.ps1](https://raw.githubusercontent.com/TommyPaulkDell/source/refs/heads/main/GetDellSDDC.ps1)
 
-### RDP into a cluster node:
+### RDP/iDRAC Virtual Console into a cluster node with the LCM/Domain account with admin rights:
 
 1. If **Sconfig** launches, choose **option 15** to exit to PowerShell.
 2. Launch **Notepad** (type `notepad`).
