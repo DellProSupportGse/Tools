@@ -1,5 +1,6 @@
 ﻿Function Test-DellAzureLocalIssues {
 
+[CmdletBinding(SupportsShouldProcess)]
 param(
     [switch]$FixErrors,
     [switch]$FixWarningsAlso,
@@ -7,7 +8,7 @@ param(
     [switch]$ApproveAllFixesAutomatically,
     [switch]$IgnoreAzureLocalRequired
 )
-    $ver="0.736"
+    $ver="0.9"
 
     # Check if the current session is running as Administrator
     if (-not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -100,9 +101,10 @@ param(
     Function Test-iDracRedfish {
         Write-Host "Checking iDrac redfish url..."
         $Redfish=Invoke-Command -ComputerName $nodes -ScriptBlock {
-            add-type "using System.Net;using System.Security.Cryptography.X509Certificates;public class T : ICertificatePolicy {public bool CheckValidationResult(ServicePoint srvPoint, X509Certificate certificate,WebRequest request, int certificateProblem) {return true;}}";[System.Net.ServicePointManager]::CertificatePolicy = New-Object T
+            if ($PSVersionTable.PSVersion.Major -lt 6) {add-type "using System.Net;using System.Security.Cryptography.X509Certificates;public class T : ICertificatePolicy {public bool CheckValidationResult(ServicePoint srvPoint, X509Certificate certificate,WebRequest request, int certificateProblem) {return true;}}";[System.Net.ServicePointManager]::CertificatePolicy = New-Object T}
             $iDracIP=(Get-CimInstance win32_networkadapterconfiguration | ? Description -like "*NDIS*" -ErrorAction SilentlyContinue).DHCPServer
-            $result=try {Invoke-RestMethod https://$iDracIP/redfish/v1/ -UseBasicParsing} catch {}
+            $tls=@{}; if ($PSVersionTable.PSVersion.Major -ge 6) {$tls=@{SkipCertificateCheck=$true}}
+            $result=try {Invoke-RestMethod https://$iDracIP/redfish/v1/ @tls -UseBasicParsing} catch {}
             If ($result.Vendor -ne 'Dell') {$work=$false} else {$work=$true}
             $IPAddress=(Get-PcsvDevice).IPv4Address
             [PSCustomObject]@{"PSComputerName"=$env:COMPUTERNAME;"Success"=$work;"IPAddress"=$IPAddress}
@@ -308,19 +310,6 @@ param(
                 $_.Size * $multiplier
             } | Measure-Object -Sum).Sum
             $totalDiskCount   = $physicalDisks.Count
-            $maxFootprint = ($vDisks | ForEach-Object {
-
-                $copies = $_.NumberOfDataCopies
-
-                $multiplier = if ($copies -in 1..6) {
-                    $copies
-                } else {
-                    2
-                }
-
-                $_.Size * $multiplier
-
-            } | Measure-Object -Sum).Sum
             # Failure reserve rule
             $failureReserve = if ($totalDiskCount -lt 11) {
                 $largestDisk
@@ -401,29 +390,7 @@ param(
                 # Core metrics
                 $physicalDisks = $pool | Get-PhysicalDisk
                 $largestDisk     = ($physicalDisks | Measure-Object Size -Maximum).Maximum
-                $totalAllocatedMax = ($vDisks | ForEach-Object {
-                    $copies = $_.NumberOfDataCopies
-                    $multiplier = if ($copies -in 1..6) {
-                        $copies
-                    } else {
-                        2
-                    }
-                    $_.Size * $multiplier
-                } | Measure-Object -Sum).Sum
                 $totalDiskCount   = $physicalDisks.Count
-                $maxFootprint = ($vDisks | ForEach-Object {
-
-                    $copies = $_.NumberOfDataCopies
-
-                    $multiplier = if ($copies -in 1..6) {
-                        $copies
-                    } else {
-                        2
-                    }
-
-                    $_.Size * $multiplier
-
-                } | Measure-Object -Sum).Sum
                 # Failure reserve rule
                 $failureReserve = if ($totalDiskCount -lt 11) {
                     $largestDisk + 100GB
@@ -481,7 +448,7 @@ param(
                 CurrentPercent   = $null
                 MaxPercent       = $null
                 UsableCapacity   = $null
-                Error            = $null
+                Error            = $_.Exception.Message
             }
         }
     }
@@ -586,7 +553,7 @@ param(
                     LogName   = 'System'
                     Id        = $eventIds
                     StartTime = $startTime
-                } | Select-Object TimeCreated,MachineName,Id,@{L="Message";E={$_.Properties.Value}}
+                } | Select-Object TimeCreated,MachineName,Id,@{L="Message";E={$_.Message}}
 
             } -ArgumentList $startTime, $eventIds
 
@@ -617,7 +584,7 @@ param(
                 Select-Object Name, Count |
                 Sort-Object Count -Descending
             if (($vmCounts.name).count -gt 1) {
-                $offenderAverage=[int]((Measure-Object -Sum $vmCounts.count).Sum/($vmCounts.name).count)
+                $offenderAverage=[int]($vmCounts | Measure-Object Count -Average).Average
             } else {
                 $offenderAverage=0
             }
@@ -630,8 +597,9 @@ param(
             # 4. Resolve VM objects and filter NON-Windows only
             $nonWindowsGroups += foreach ($group in $clusterGroups) {
                 $vm = Get-VM -ComputerName $nodes -Name $group.Name -ErrorAction SilentlyContinue | ? State -eq "Running"
-                $VmWmi = gwmi -namespace root\virtualization\v2 -query "Select * From Msvm_ComputerSystem Where ElementName='$(($vm).Name)'" -ComputerName $vm.PSComputerName
-                $Kvp = gwmi -namespace root\virtualization\v2 -query "Associators of {$VmWmi} Where AssocClass=Msvm_SystemDevice ResultClass=Msvm_KvpExchangeComponent" -ComputerName $vm.PSComputerName
+                if (-not $vm) {continue}
+                $VmCim = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "ElementName='$($vm.Name)'" -ComputerName $vm.PSComputerName
+                $Kvp = Get-CimAssociatedInstance -InputObject $VmCim -Association Msvm_SystemDevice -ResultClassName Msvm_KvpExchangeComponent -ComputerName $vm.PSComputerName
                 $OSPlatformId=$Kvp.GuestIntrinsicExchangeItems | %{
                     $xml = [xml]$_
                     if ($xml.INSTANCE.PROPERTY | Where-Object { $_.Name -eq 'Name' -and $_.VALUE -eq 'OSPlatformId' }) {
@@ -690,7 +658,8 @@ param(
                     $RawValue
                     )
                     $i = 0 ; $Labels = ("s", "ms", "$([char]956)s", "ns") # Petabits, just in case!
-                    Do { $RawValue *= 1000 ; $i++ } While ( $RawValue -Lt 1 )
+                    If (-not $RawValue) {$RawValue = 0}
+                    Do { $RawValue *= 1000 ; $i++ } While ( $RawValue -Lt 1 -and $RawValue -ne 0 -and $i -lt $Labels.Count )
                     # Return
                     [String][Math]::Round($RawValue, 2) + " " + $Labels[$i]
                     }
@@ -767,7 +736,7 @@ param(
                     Write-ToHost "All physical disks passed"
                     return $false
                 }
-                } catch { Show-Warning "Unable to get latency outlier Data.  `nError="+$_.Exception.Message
+                } catch { Write-ToHost "Unable to get latency outlier Data.  `nError=$($_.Exception.Message)" -Level 2 -Checkmark 2
                 }
             }
     }
@@ -778,9 +747,7 @@ param(
         $allResults = @()
         Write-Host "Checking disk endurance and media failures"
 
-        foreach ($node in $nodes) {
-            $nodeName = $node.Name
-
+        foreach ($nodeName in $nodes) {
             $results = Invoke-Command -ComputerName $nodeName -ScriptBlock {
                 $disks = Get-PhysicalDisk
                 $reliability = $disks | Get-StorageReliabilityCounter
@@ -824,7 +791,7 @@ param(
         }
         if ($allResults) {
             Foreach ($badDisks in ($allResults | ? Action -eq "Purchase")) {
-                Write-ToHost "Disk(s) with SN $($badDisks.SerialNumber) and $($badDsisks.Details) have reached end of life and need(s) to be purchased and replaced" -Level 3 -Checkmark 3
+                Write-ToHost "Disk(s) with SN $($badDisks.SerialNumber) and $($badDisks.Details) have reached end of life and need(s) to be purchased and replaced" -Level 3 -Checkmark 3
             }
             Foreach ($badDisks in ($allResults | ? Action -eq "Reseat")) {
                 Write-ToHost "Disk(s) with SN $($badDisks.SerialNumber) may need to be reseated and/or the host rebooted" -Level 2 -Checkmark 2
@@ -898,7 +865,7 @@ param(
                 Write-ToHost "No errors found in the last 12 hours of reports since last update attempt."
                 return $null
             } else {
-                Write-ToHost "$($ErrorReport.Message -join '`r`n')" -Level 3 -Checkmark 3
+                Write-ToHost "$($ErrorReport.Message -join [Environment]::NewLine)" -Level 3 -Checkmark 3
                 return $ErrorReport
             }
         }
@@ -917,8 +884,8 @@ param(
     }
     function Test-MismatchedPSModules {
         Write-Host "Testing for mismatched PS module errors"
-        $HealthCheckTime=[TimeZoneInfo]::ConvertTimeFromUtc((Get-SolutionUpdateEnvironment -Verbose:$false).HealthCheckDate,[TimeZoneInfo]::Local)
         try {
+            $HealthCheckTime=[TimeZoneInfo]::ConvertTimeFromUtc((Get-SolutionUpdateEnvironment -Verbose:$false).HealthCheckDate,[TimeZoneInfo]::Local)
             $startTime = $HealthCheckTime.AddHours(-1)
             $endTime = $HealthCheckTime.AddHours(1)
         } catch {
@@ -938,7 +905,7 @@ param(
         Foreach ($event in $events) {
             if ($event.Message -like "Checking version of PS module*") {
                 if ($event.Message -match "'([^']+)'.*?'([^']+)'.*?'([^']+)'.*?'([^']+)'") {
-                    if ((((Get-InstalledModule -Name $matches[1] -AllVersions).Version | %{[version]$_}) -gt [version]$matches[4])) {
+                    if ((((Get-InstalledModule -Name $matches[1] -AllVersions -ErrorAction SilentlyContinue).Version | %{[version]$_}) -gt [version]$matches[4])) {
                         $badModules += [PSCustomObject]@{
                             ModuleName      = $matches[1]
                             NodeName        = $matches[2]
@@ -1196,9 +1163,8 @@ param(
             try {$testErr=$testErr | ? {$_ -notlike "*System error.*"}} catch {}
             Get-PSRepository "PSGallery" | Set-PSRepository -InstallationPolicy $iPolicy -Verbose:$false -WarningAction SilentlyContinue
             $failedTests=$Tests | ? Status -eq "Failed"
-            $failedTests | ft -AutoSize
             if ($failedTests) {
-                $failedTests | ft -AutoSize
+                $failedTests | Format-Table -AutoSize | Out-Host
                 Write-ToHost "Some Aks Arc tests failed" -Level 3 -Checkmark 3
                 return $failedTests
             } elseif ($testErr -eq $null -or $testErr.count -eq 0 -or $arctest -match "All tests passed successfully") {
@@ -1584,6 +1550,128 @@ param(
         return $nonCompliant
     }
 
+    function Test-AzLocalQuorumWitness {
+        Write-Host "Testing cluster quorum witness..."
+        $quorumType = (Get-ClusterQuorum).QuorumType
+        $nodeCount = (Get-ClusterNode).Count
+        if ($quorumType -eq "NodeMajority" -and $nodeCount -lt 5) {
+            Write-ToHost "No cluster witness configured on a $nodeCount-node cluster (recommended for fewer than five nodes)" -Checkmark 2 -Level 2
+            return $true
+        }
+        Write-ToHost "Cluster quorum witness check passed (QuorumType: $quorumType)"
+        return $false
+    }
+    function Test-AzLocalClusterNetworkRoles {
+        Write-Host "Testing cluster network roles..."
+        $badNetworks = @(Get-ClusterNetwork | Where-Object { -not $_.Address -and $_.Role -ne "None" })
+        if ($badNetworks) {
+            Write-ToHost "Cluster network(s) $($badNetworks.Name -join ',') have no IP address but a cluster role; role should be None" -Checkmark 3 -Level 3
+            return $true
+        }
+        Write-ToHost "Cluster network roles are correct"
+        return $false
+    }
+    function Test-AzLocalRegistration {
+        Write-Host "Testing Azure Local cloud registration..."
+        $reg = Get-AzureStackHCI -ErrorAction SilentlyContinue
+        if (-not $reg) {
+            Write-ToHost "Could not determine Azure Local registration status" -Checkmark 3 -Level 3
+            return $true
+        }
+        if ($reg.RegistrationStatus -ne "Registered" -or $reg.ConnectionStatus -ne "Connected") {
+            Write-ToHost "Azure Local registration: $($reg.RegistrationStatus), connection: $($reg.ConnectionStatus)" -Checkmark 3 -Level 3
+            return $true
+        }
+        Write-ToHost "Azure Local is registered and connected to Azure"
+        return $false
+    }
+    function Test-AzLocalTimeSync {
+        Write-Host "Testing time source and clock drift on all nodes..."
+        $timeInfo = Invoke-Command -ComputerName $nodes -ScriptBlock {
+            [PSCustomObject]@{
+                Node   = $env:COMPUTERNAME
+                UtcNow = [DateTime]::UtcNow
+                Source = (w32tm /query /source 2>$null | Out-String).Trim()
+            }
+        }
+        $localUtc = [DateTime]::UtcNow
+        $badTime = @($timeInfo | Where-Object { [math]::Abs(($_.UtcNow - $localUtc).TotalSeconds) -gt 5 -or $_.Source -match "Local CMOS|Free-running" })
+        if ($badTime) {
+            foreach ($t in $badTime) {
+                Write-ToHost "Node $($t.Node) time issue: source '$($t.Source)', drift $([math]::Round(($t.UtcNow - $localUtc).TotalSeconds,1)) seconds" -Checkmark 3 -Level 3
+            }
+            return $true
+        }
+        Write-ToHost "All nodes have a valid time source and are within 5 seconds of each other"
+        return $false
+    }
+    function Test-AzLocalStorageNicConfig {
+        Write-Host "Testing storage NIC jumbo frames and RDMA on all nodes..."
+        $storageNics = @($GetNetIntent | Where-Object IsStorageIntentSet -eq $true | ForEach-Object { $_.NetAdapterNamesAsList })
+        if (-not $storageNics) {
+            Write-ToHost "No storage intent NICs found" -Checkmark 2 -Level 2
+            return $false
+        }
+        $nicInfo = Invoke-Command -ComputerName $nodes -ArgumentList (,$storageNics) -ScriptBlock {
+            param($names)
+            $jumbo = Get-NetAdapterAdvancedProperty -Name $names -DisplayName "Jumbo Packet" -ErrorAction SilentlyContinue
+            $rdma = Get-NetAdapterRdma -Name $names -ErrorAction SilentlyContinue
+            foreach ($n in $names) {
+                [PSCustomObject]@{
+                    Node  = $env:COMPUTERNAME
+                    Nic   = $n
+                    Jumbo = ($jumbo | Where-Object Name -eq $n).DisplayValue
+                    Rdma  = ($rdma | Where-Object Name -eq $n).Enabled
+                }
+            }
+        }
+        $badJumbo = @($nicInfo | Where-Object { $_.Jumbo -notmatch "9014" })
+        $badRdma = @($nicInfo | Where-Object { $_.Rdma -ne $true })
+        if ($badJumbo) {
+            Write-ToHost "Storage NIC(s) without 9014-byte jumbo frames: $(($badJumbo | ForEach-Object { "$($_.Node)/$($_.Nic)" }) -join ', ')" -Checkmark 3 -Level 3
+        }
+        if ($badRdma) {
+            Write-ToHost "RDMA disabled on storage NIC(s): $(($badRdma | ForEach-Object { "$($_.Node)/$($_.Nic)" }) -join ', ')" -Checkmark 3 -Level 3
+        }
+        if ($badJumbo -or $badRdma) { return $true }
+        Write-ToHost "Storage NICs have jumbo frames and RDMA enabled"
+        return $false
+    }
+    function Test-AzLocalCertificateExpiry {
+        Write-Host "Checking for certificates expiring within 30 days on all nodes..."
+        $expiring = @(Invoke-Command -ComputerName $nodes -ScriptBlock {
+            Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.NotAfter -lt (Get-Date).AddDays(30) } | ForEach-Object {
+                [PSCustomObject]@{ Node = $env:COMPUTERNAME; Subject = $_.Subject; NotAfter = $_.NotAfter }
+            }
+        })
+        if ($expiring) {
+            Write-ToHost "$($expiring.Count) certificate(s) expire or have expired within 30 days (first: $($expiring[0].Node) $($expiring[0].Subject), expires $($expiring[0].NotAfter))" -Checkmark 2 -Level 2
+            return $true
+        }
+        Write-ToHost "No certificates expiring within 30 days"
+        return $false
+    }
+    function Test-AzLocalDriverConsistency {
+        Write-Host "Checking BIOS and physical NIC driver versions match across nodes..."
+        $inventory = Invoke-Command -ComputerName $nodes -ScriptBlock {
+            [PSCustomObject]@{
+                Node = $env:COMPUTERNAME
+                Bios = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
+                Nics = @(Get-NetAdapter -Physical | ForEach-Object { [PSCustomObject]@{ Description = $_.InterfaceDescription; Version = $_.DriverVersion } })
+            }
+        }
+        $biosMismatch = @($inventory.Bios | Sort-Object -Unique).Count -gt 1
+        $nicMismatch = @($inventory | ForEach-Object { $_.Nics } | Group-Object Description | Where-Object { @($_.Group.Version | Sort-Object -Unique).Count -gt 1 })
+        if ($biosMismatch) {
+            Write-ToHost "BIOS versions differ across nodes: $(($inventory | ForEach-Object { "$($_.Node)=$($_.Bios)" }) -join ', ')" -Checkmark 2 -Level 2
+        }
+        if ($nicMismatch) {
+            Write-ToHost "NIC driver versions differ across nodes for: $(($nicMismatch.Name) -join ', ')" -Checkmark 2 -Level 2
+        }
+        if ($biosMismatch -or $nicMismatch) { return $true }
+        Write-ToHost "BIOS and NIC driver versions match across nodes"
+        return $false
+    }
     #endregion Test Scripts
 
     # Main Process
@@ -1954,7 +2042,7 @@ function Send-ToolTelemetry {
         Get-Job -Name "SUJob" -ErrorAction SilentlyContinue | Remove-Job -Force
     }
     if (Test-SolutionUpdateCommand) {
-        If (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning) {
+        If (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning -and $PSCmdlet.ShouldProcess(($nodes -join ','), "Restart Azure Stack HCI cluster groups")) {
             Write-Host "Fixing Get Solution Update command. Est Time is less than five minutes" -ForegroundColor Cyan
             Get-ClusterGroup "Azure Stack HCI Download Service Cluster Group","Azure Stack HCI Health Service Cluster Group","Azure Stack HCI Orchestrator Service Cluster Group","Azure Stack HCI Update Service Cluster Group" | Stop-ClusterGroup | Move-ClusterGroup | Start-ClusterGroup
             Write-Host "Restarting cluster groups finished."
@@ -1976,17 +2064,17 @@ function Send-ToolTelemetry {
     $GetNetIntentGlobalStatus=Get-NetIntentStatus -GlobalOverrides
     $failedNetIntent=Test-NetIntents
     If ($failedNetIntent)  {
-        If ($FixErrors -or $FixWarningsAlso) {
+        If (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess(((($failedNetIntent).Host | Sort-Object -Unique) -join ','), "Fix Net Intents")) {
             Write-Host "Fixing Net Intents. Est Time is less than $($failedNetIntent.count+1) minutes" -ForegroundColor Cyan
             Get-service -ComputerName (($failedNetIntent).host | sort -Unique) "NetworkAtc" | Stop-Service
             Get-service -ComputerName (($failedNetIntent).host | sort -Unique) "NetworkAtc" | Start-Service -Verbose
-            Foreach ($dNetAdapter in ($GetNetAdapterAll | ? {($GetNetIntent.NetAdapterNamesAsList) -match $_.name -and !($_.status -eq "Up" -or $_.ifOperStatus -eq "Up")})) {
+            Foreach ($dNetAdapter in ($GetNetAdapterAll | ? {$_.name -in @($GetNetIntent | % NetAdapterNamesAsList) -and !($_.status -eq "Up" -or $_.ifOperStatus -eq "Up")})) {
                   Invoke-Command -ComputerName "$(($dNetAdapter).PSComputerName)" -ScriptBlock {Enable-NetAdapter -ifAlias "$($using:dNetAdapter.Name)" -Verbose}
             }
             Sleep 5
             $GetNetAdapterAll=Invoke-Command -ComputerName $nodes -ScriptBlock {Get-NetAdapter}
             $dnetAdapter=$null
-            $dnetAdapter=($GetNetAdapterAll | ? {($GetNetIntent.NetAdapterNamesAsList) -match $_.name -and !($_.status -eq "Up" -or $_.ifOperStatus -eq "Up")})
+            $dnetAdapter=($GetNetAdapterAll | ? {$_.name -in @($GetNetIntent | % NetAdapterNamesAsList) -and !($_.status -eq "Up" -or $_.ifOperStatus -eq "Up")})
             if ($dnetAdapter) {
                 Write-ToHost "Net adapter(s) $($dnetAdapter.Name -join ',') on node(s) $($dNetAdapter.PSComputerName -join ",") in Net Intents are not working!!" -Level 4 -Checkmark 4
             }
@@ -1997,17 +2085,19 @@ function Send-ToolTelemetry {
                      try {Set-NetIntentRetryState -NodeName "$($failedIntent.Host)" -Name "$($failedIntent.IntentName)" -Wait} catch {}
                 }
             }
+            $waited=0
             do {
                 Start-Sleep 10
+                $waited+=10
                 $ready = Get-NetIntentStatus | Where-Object { $_.LastSuccess }
-            } until ($ready)
+            } until ($ready -or $waited -ge 600)
             $GetNetIntentStatus=Get-NetIntentStatus
             $GetNetIntentGlobalStatus=Get-NetIntentStatus -GlobalOverrides
             $failedNetIntent=Test-NetIntents
             If ($failedNetIntent) {Write-ToHost "Fix Net Intents FAILED!!!" -Level 4 -Checkmark 4;$testPass=3}
         } else {
             $testPass=2
-            $dnetAdapter=($GetNetAdapterAll | ? {($GetNetIntent.NetAdapterNamesAsList) -match $_.name -and !($_.status -eq "Up" -or $_.ifOperStatus -eq "Up")})
+            $dnetAdapter=($GetNetAdapterAll | ? {$_.name -in @($GetNetIntent | % NetAdapterNamesAsList) -and !($_.status -eq "Up" -or $_.ifOperStatus -eq "Up")})
             if ($dnetAdapter) {
                 Write-Host "Recommendation: Plug in and enable network adapters used in Net Intents and Retry the failed Net Intents"
             } else {
@@ -2019,10 +2109,10 @@ function Send-ToolTelemetry {
     Write-Host ""
     #$IdracIP=((ipconfig /all | Select-String "NDIS" -Context 0,15).tostring().split('`n') | select-string -SimpleMatch "DHCP Server" | %{[regex]::Match($_,"(\b169\.254\.\d{1,3}\.\d{1,3}\b)")}).groups[1].value
     #$iDracIP=(Get-CimInstance win32_networkadapterconfiguration | ? Description -like "*NDIS*").DHCPServer
-    add-type "using System.Net;using System.Security.Cryptography.X509Certificates;public class T : ICertificatePolicy {public bool CheckValidationResult(ServicePoint srvPoint, X509Certificate certificate,WebRequest request, int certificateProblem) {return true;}}";[System.Net.ServicePointManager]::CertificatePolicy = New-Object T
+    if ($PSVersionTable.PSVersion.Major -lt 6) {add-type "using System.Net;using System.Security.Cryptography.X509Certificates;public class T : ICertificatePolicy {public bool CheckValidationResult(ServicePoint srvPoint, X509Certificate certificate,WebRequest request, int certificateProblem) {return true;}}";[System.Net.ServicePointManager]::CertificatePolicy = New-Object T}
     $failediDracDHCP=Test-iDracHostNicDHCP
     if ($failediDracDHCP) {
-        If ($FixErrors -or $FixWarningsAlso) {
+        If (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess(($failediDracDHCP.PSComputerName -join ','), "Enable DHCP on iDrac host NIC")) {
             Write-Host "Fixing iDrac Host Nic DHCP. Est Time is less than one minute" -ForegroundColor Cyan
             Invoke-Command -ComputerName $failediDracDHCP.PSComputerName -ScriptBlock {
                 Get-NetAdapter -ifdesc *NDIS* | Get-NetIPAddress | Remove-NetIPAddress -Confirm:$false -Verbose
@@ -2045,7 +2135,7 @@ function Send-ToolTelemetry {
     $failediDracRedfish=@()
     $failediDracRedfish+=Test-iDracRedfish
     if ($failediDracRedfish) {
-        If (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning) {
+        If (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning -and $PSCmdlet.ShouldProcess(($failediDracRedfish.PSComputerName -join ','), "Reboot iDrac(s) to restore Redfish")) {
             Write-Host "Fixing iDrac Redfish. Est Time is five minutes" -ForegroundColor Cyan
             Write-Host "Please Enter IDrac Credentials for Host $($failediDracRedfish[0].PSComputerName)"
             Invoke-Command -ComputerName $nodes -ScriptBlock {Get-NetFirewallRule -DisplayName "Block-Idrac-Https-a897gt98gydf" -ErrorAction SilentlyContinue | Set-NetFirewallRule -Enabled False}
@@ -2054,9 +2144,10 @@ function Send-ToolTelemetry {
             } while (($credential.GetNetworkCredential().Password -ne $cred2.GetNetworkCredential().Password) -or ($credential.GetNetworkCredential().UserName -ne $cred2.GetNetworkCredential().UserName))
             $IdracReboots=@()
             $IdracReboots+=$failediDracRedfish.PSComputerName | %{$failedDrac=$_;Invoke-Command -ComputerName $_ -ScriptBlock {
-                add-type "using System.Net;using System.Security.Cryptography.X509Certificates;public class T : ICertificatePolicy {public bool CheckValidationResult(ServicePoint srvPoint, X509Certificate certificate,WebRequest request, int certificateProblem) {return true;}}";[System.Net.ServicePointManager]::CertificatePolicy = New-Object T
+                if ($PSVersionTable.PSVersion.Major -lt 6) {add-type "using System.Net;using System.Security.Cryptography.X509Certificates;public class T : ICertificatePolicy {public bool CheckValidationResult(ServicePoint srvPoint, X509Certificate certificate,WebRequest request, int certificateProblem) {return true;}}";[System.Net.ServicePointManager]::CertificatePolicy = New-Object T}
                 $iDracIP=(Get-CimInstance win32_networkadapterconfiguration | ? Description -like "*NDIS*" -ErrorAction SilentlyContinue).DHCPServer
-                $extIP=$iDracIP=(Get-PcsvDevice).IPv4Address
+                $extIP=(Get-PcsvDevice).IPv4Address
+                $tls=@{}; if ($PSVersionTable.PSVersion.Major -ge 6) {$tls=@{SkipCertificateCheck=$true}}
                 $credential=$using:credential
                 $token=$null
                 # 1. Create a session and get X-auth token
@@ -2068,11 +2159,11 @@ function Send-ToolTelemetry {
                 } | ConvertTo-Json
                 $session=$null
                 $RespErr=$null
-                $session = Invoke-WebRequest -Uri $loginUri -Method Post -Body $body -ContentType "application/json" -UseBasicParsing -ErrorVariable RespErr 
+                $session = Invoke-WebRequest -Uri $loginUri -Method Post -Body $body -ContentType "application/json" @tls -UseBasicParsing -ErrorVariable RespErr 
  
                 # Token is returned in the X-Auth-Token response header
-                $token = $token = $session.Headers['X-Auth-Token'].Trim()
-                $sessionUrl = $session.Headers['Location']
+                $token = ([string]($session.Headers['X-Auth-Token'] | Select-Object -First 1)).Trim()
+                $sessionUrl = [string]($session.Headers['Location'] | Select-Object -First 1)
  
                 # Location is usually relative, e.g. /redfish/v1/SessionService/Sessions/1
                 if ($sessionUrl -and -not $sessionUrl.StartsWith('http')) {
@@ -2082,7 +2173,7 @@ function Send-ToolTelemetry {
                     'Content-Type' = 'application/json'
                     'X-Auth-Token' = $token
                 }
-                IF($RespErr -match 'The authentication credentials included with this request are missing or invalid.' -or $RespErr.Message -eq "The remote server returned an error: (401) Unauthorized."){
+                IF($RespErr -match 'The authentication credentials included with this request are missing or invalid.' -or $RespErr.Message -eq "The remote server returned an error: (401) Unauthorized." -or $RespErr.Exception.Response.StatusCode -eq 401 -or "$($RespErr.Message)" -match '401'){
                     $RespErr=""
                     $password=Read-Host "Password incorrect for iDrac on host $($env:COMPUTERNAME). Please enter $($credential.UserName) password" -AsSecureString
                     $credential = New-Object System.Management.Automation.PSCredential($credential.UserName, $password)
@@ -2096,11 +2187,11 @@ function Send-ToolTelemetry {
                     } | ConvertTo-Json
                     $session=$null
                     $RespErr=$null
-                    $session = Invoke-WebRequest -Uri $loginUri -Method Post -Body $body -ContentType "application/json" -UseBasicParsing -ErrorVariable RespErr 
+                    $session = Invoke-WebRequest -Uri $loginUri -Method Post -Body $body -ContentType "application/json" @tls -UseBasicParsing -ErrorVariable RespErr 
  
                     # Token is returned in the X-Auth-Token response header
-                    $token = $token = $session.Headers['X-Auth-Token'].Trim()
-                    $sessionUrl = $session.Headers['Location']
+                    $token = ([string]($session.Headers['X-Auth-Token'] | Select-Object -First 1)).Trim()
+                    $sessionUrl = [string]($session.Headers['Location'] | Select-Object -First 1)
  
                     # Location is usually relative, e.g. /redfish/v1/SessionService/Sessions/1
                     if ($sessionUrl -and -not $sessionUrl.StartsWith('http')) {
@@ -2112,10 +2203,10 @@ function Send-ToolTelemetry {
                     'Content-Type' = 'application/json'
                     'X-Auth-Token' = $token
                 }
-                $post_result = Invoke-WebRequest -UseBasicParsing -Uri "https://$iDracIP/redfish/v1/Managers/iDRAC.Embedded.1/Actions/Manager.Reset" -Method Post -Body (@{"ResetType"="GracefulRestart"} | ConvertTo-Json -Compress) -ContentType 'application/json' -Headers $headers -ErrorVariable RespErr -ErrorAction SilentlyContinue
+                $post_result = Invoke-WebRequest @tls -UseBasicParsing -Uri "https://$iDracIP/redfish/v1/Managers/iDRAC.Embedded.1/Actions/Manager.Reset" -Method Post -Body (@{"ResetType"="GracefulRestart"} | ConvertTo-Json -Compress) -ContentType 'application/json' -Headers $headers -ErrorVariable RespErr -ErrorAction SilentlyContinue
                 if ($sessionUrl -and $token) {
                 try {
-                    Invoke-WebRequest -Uri $sessionUrl -Method Delete -Headers @{'X-Auth-Token' = $token} -UseBasicParsing -ErrorAction SilentlyContinue | Out-Null
+                    Invoke-WebRequest -Uri $sessionUrl -Method Delete -Headers @{'X-Auth-Token' = $token} @tls -UseBasicParsing -ErrorAction SilentlyContinue | Out-Null
                 } catch {}
                 }
                 If ($RespErr) {
@@ -2131,11 +2222,11 @@ function Send-ToolTelemetry {
                     } | ConvertTo-Json
                     $session=$null
                     $RespErr=$null
-                    $session = Invoke-WebRequest -Uri $loginUri -Method Post -Body $body -ContentType "application/json" -UseBasicParsing -ErrorVariable RespErr 
+                    $session = Invoke-WebRequest -Uri $loginUri -Method Post -Body $body -ContentType "application/json" @tls -UseBasicParsing -ErrorVariable RespErr 
  
                     # Token is returned in the X-Auth-Token response header
-                    $token = $token = $session.Headers['X-Auth-Token'].Trim()
-                    $sessionUrl = $session.Headers['Location']
+                    $token = ([string]($session.Headers['X-Auth-Token'] | Select-Object -First 1)).Trim()
+                    $sessionUrl = [string]($session.Headers['Location'] | Select-Object -First 1)
  
                     # Location is usually relative, e.g. /redfish/v1/SessionService/Sessions/1
                     if ($sessionUrl -and -not $sessionUrl.StartsWith('http')) {
@@ -2145,7 +2236,7 @@ function Send-ToolTelemetry {
                         'Content-Type' = 'application/json'
                         'X-Auth-Token' = $token
                     }
-                    IF($RespErr -match 'The authentication credentials included with this request are missing or invalid.' -or $RespErr.Message -eq "The remote server returned an error: (401) Unauthorized."){
+                    IF($RespErr -match 'The authentication credentials included with this request are missing or invalid.' -or $RespErr.Message -eq "The remote server returned an error: (401) Unauthorized." -or $RespErr.Exception.Response.StatusCode -eq 401 -or "$($RespErr.Message)" -match '401'){
                         $RespErr=""
                         $password=Read-Host "Password incorrect for iDrac on host $($env:COMPUTERNAME). Please enter $($credential.UserName) password" -AsSecureString
                         $credential = New-Object System.Management.Automation.PSCredential($credential.UserName, $password)
@@ -2160,11 +2251,11 @@ function Send-ToolTelemetry {
                         } | ConvertTo-Json
                         $session=$null
                         $RespErr=$null
-                        $session = Invoke-WebRequest -Uri $loginUri -Method Post -Body $body -ContentType "application/json" -UseBasicParsing -ErrorVariable RespErr 
+                        $session = Invoke-WebRequest -Uri $loginUri -Method Post -Body $body -ContentType "application/json" @tls -UseBasicParsing -ErrorVariable RespErr 
  
                         # Token is returned in the X-Auth-Token response header
-                        $token = $token = $session.Headers['X-Auth-Token'].Trim()
-                        $sessionUrl = $session.Headers['Location']
+                        $token = ([string]($session.Headers['X-Auth-Token'] | Select-Object -First 1)).Trim()
+                        $sessionUrl = [string]($session.Headers['Location'] | Select-Object -First 1)
  
                         # Location is usually relative, e.g. /redfish/v1/SessionService/Sessions/1
                         if ($sessionUrl -and -not $sessionUrl.StartsWith('http')) {
@@ -2175,12 +2266,12 @@ function Send-ToolTelemetry {
                         'Content-Type' = 'application/json'
                         'X-Auth-Token' = $token
                     }
-                    $post_result = Invoke-WebRequest -UseBasicParsing -Uri "https://$ExtIP/redfish/v1/Managers/iDRAC.Embedded.1/Actions/Manager.Reset" -Method Post -Body (@{"ResetType"="GracefulRestart"} | ConvertTo-Json -Compress) -ContentType 'application/json' -Headers $headers -ErrorVariable RespErr -ErrorAction SilentlyContinue
+                    $post_result = Invoke-WebRequest @tls -UseBasicParsing -Uri "https://$ExtIP/redfish/v1/Managers/iDRAC.Embedded.1/Actions/Manager.Reset" -Method Post -Body (@{"ResetType"="GracefulRestart"} | ConvertTo-Json -Compress) -ContentType 'application/json' -Headers $headers -ErrorVariable RespErr -ErrorAction SilentlyContinue
                     If ($RespErr) {Write-Warning $RespErr}
                 }
                 if ($sessionUrl -and $token) {
                 try {
-                    Invoke-WebRequest -Uri $sessionUrl -Method Delete -Headers @{'X-Auth-Token' = $token} -UseBasicParsing -ErrorAction SilentlyContinue | Out-Null
+                    Invoke-WebRequest -Uri $sessionUrl -Method Delete -Headers @{'X-Auth-Token' = $token} @tls -UseBasicParsing -ErrorAction SilentlyContinue | Out-Null
                 } catch {}
                 }
                 if ($post_result.StatusCode -eq 204) {
@@ -2229,7 +2320,7 @@ function Send-ToolTelemetry {
     Write-Host ""
     $nonCompliant=Test-HWTimeout
     If ($nonCompliant)  {
-        If ($FixErrors -or $FixWarningsAlso) {
+        If (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess(($nonCompliant.Node -join ','), "Set HWTimeout registry key")) {
             Write-Host "Fixing HWTimeout registry key. Est Time is less than one minute" -ForegroundColor Cyan
             Invoke-Command -ComputerName $nonCompliant.Node -ScriptBlock {
                 $path = "HKLM:\SYSTEM\CurrentControlSet\Services\spaceport\Parameters"
@@ -2248,7 +2339,7 @@ function Send-ToolTelemetry {
     Write-Host ""
     $nonCompliant=Test-VMMIgrationPerformanceOption
     If ($nonCompliant)  {
-        If ($FixErrors -or $FixWarningsAlso) {
+        If (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess(($nonCompliant.Node -join ','), "Set VM migration performance option to SMB")) {
             Write-Host "Fixing VM migration performance option. Est Time is less than one minute" -ForegroundColor Cyan
             Set-VMHost -ComputerName $nonCompliant.node -VirtualMachineMigrationPerformanceOption SMB
             $nonCompliant=Test-VMMIgrationPerformanceOption
@@ -2262,7 +2353,7 @@ function Send-ToolTelemetry {
     Write-Host ""
     $disksInMaint= Test-NodesUpDisksinMaintMode
     If ($disksInMaint)  {
-        If (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning) {
+        If (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning -and $PSCmdlet.ShouldProcess(($disksInMaint.SerialNumber -join ','), "Disable storage maintenance mode")) {
             Write-Host "Taking disks out of maintenance mode. Est Time is less than five minutes" -ForegroundColor Cyan
             Repair-ClusterS2D -DisableStorageMaintenanceMode -Verbose
             $disksFixed=foreach ($disk in $disksInMaint) {
@@ -2309,7 +2400,7 @@ function Send-ToolTelemetry {
     Write-Host ""
     $nonCompliant=Test-TimeZone
     If ($nonCompliant)  {
-        If ($FixErrors -or $FixWarningsAlso) {
+        If (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess(($nonCompliant.Node -join ','), "Set time zone")) {
             Write-Host "Fixing tome zone consistency. Est Time is less than one minute" -ForegroundColor Cyan
             $tz=$global:dTimeZone
             Invoke-Command -ComputerName $nonCompliant.Node -ScriptBlock {Set-TimeZone -Id $using:tz}
@@ -2323,7 +2414,7 @@ function Send-ToolTelemetry {
     $testReport+= [PSCustomObject] @{TestName="Test-TimeZone";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
     Write-Host ""
     If (Test-ClusterShutdownTime) {
-        if ($FixErrors -or $FixWarningsAlso) {
+        if (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess((Get-Cluster).Name, "Set cluster shutdown timeout")) {
             Write-Host "Fixing cluster shutdown timeout. Est Time is less than one minute" -ForegroundColor Cyan
             (Get-Cluster).ShutdownTimeoutInMinutes=1440
             If (Test-ClusterShutdownTime) {Write-ToHost "Fix setting cluster shutdown timeout to 1440 minutes failed!!!" -Level 4 -Checkmark 4;$testPass=3}
@@ -2335,7 +2426,7 @@ function Send-ToolTelemetry {
     $testReport+= [PSCustomObject] @{TestName="Test-ClusterShutdownTime";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
     Write-Host ""
     If (Test-InvalidCAUReports) {
-        if ($FixErrors -or $FixWarningsAlso) {
+        if (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess(($nodes -join ','), "Remove invalid CAU reports")) {
             Write-Host "Removing invalid CAU reports. Est Time is less than one minute" -ForegroundColor Cyan
             Invoke-Command -ComputerName $nodes -ScriptBlock {Remove-Item C:\Windows\Cluster\Reports\CauReport-00000101000000.xml -ErrorAction SilentlyContinue -Force}
             If (Test-InvalidCAUReports) {Write-ToHost "Fix removing invalid CAU reports failed!!!" -Level 4 -Checkmark 4;$testPass=3}
@@ -2348,7 +2439,7 @@ function Send-ToolTelemetry {
     Write-Host ""
     $FailedComputeIntents=Test-NetworkDirectOnComputeIntents
     If ($FailedComputeIntents) {
-        if ($FixErrors -or $FixWarningsAlso) {
+        if (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess(($FailedComputeIntents.IntentName -join ','), "Fix compute intent Network Direct")) {
             Write-Host "Fixing Invalid compute intent settings. Est Time is less than one minute" -ForegroundColor Cyan
             Foreach ($FailedComIntent in $FailedComputeIntents) {
                 $AdapOver=(Get-NetIntent -Name "$($FailedComIntent.IntentName)").AdapterAdvancedParametersOverride
@@ -2366,11 +2457,11 @@ function Send-ToolTelemetry {
     Write-Host ""
     $FailedStorageIntents=Test-NetworkDirectOnStorageIntents
     If ($FailedStorageIntents) {
-        if ($FixErrors -or $FixWarningsAlso) {
+        if (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess(($FailedStorageIntents.IntentName -join ','), "Fix storage intent Network Direct Technology")) {
             Write-Host "Fixing Invalid storage intent settings. Est Time is less than one minute" -ForegroundColor Cyan
             Foreach ($FailedStrIntent in $FailedStorageIntents) {
                 $dnetAdapter=@()
-                $dnetAdapter+=($GetNetAdapterAll | ? {($FailedStrIntent.NetAdapterNamesAsList) -match $_.name})
+                $dnetAdapter+=($GetNetAdapterAll | ? {$_.name -in @($FailedStrIntent | % NetAdapterNamesAsList)})
                 $NDTech=($dnetAdapter | Get-NetAdapterAdvancedProperty  -DisplayName "NetworkDirect Technology").RegistryValue | sort -Unique | Select -First 1
                 if ($NDTech -le "") {$NDTech=4}
                 $AdapOver=(Get-NetIntent -Name "$($FailedStrIntent.IntentName)").AdapterAdvancedParametersOverride
@@ -2388,7 +2479,7 @@ function Send-ToolTelemetry {
     Write-Host ""
     $nonWindowsGroups = Test-AzLocalVmMigrationFailures
     if ($nonWindowsGroups) {
-        If ($FixErrors -or $FixWarningsAlso) {
+        If (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess(($nonWindowsGroups.Name -join ','), "Lower priority of non-Windows VM cluster groups")) {
             # 6. Show candidates
             Write-Host "`nNon-Windows cluster groups eligible for Low (1000) priority:" -ForegroundColor Yellow
             $nonWindowsGroups | Select-Object Name, State | Format-Table
@@ -2408,10 +2499,11 @@ function Send-ToolTelemetry {
                 }
             }
             $nonWindowsGroups = Test-AzLocalVmMigrationFailures
-            if ($nonWindowsGroups) {Write-ToHost "Fix change high failure non-Windows VM migration priority to 1000 failed!!!" -Level 4 -Checkmark 4;$testPass=1}
+            if ($nonWindowsGroups) {Write-ToHost "Fix change high failure non-Windows VM migration priority to 1000 failed!!!" -Level 4 -Checkmark 4;$testPass=3}
+        } else {
+            $testPass=1
+            Write-Host "Recommendation: Some non-Windows VMs such as $($nonWindowsGroups.Name -join ',') may need to have their priority set to 1000 (Low) to avoid migration issues. This will have those VMs use Quick Migrate instead"
         }
-        $testPass=1
-        Write-Host "Recommendation: Some non-Windows VMs such as $($nonWindowsGroups.Name -join ',') may need to have their priority set to 1000 (Low) to avoid migration issues. This will have those VMs use Quick Migrate instead"        
     }
     $testReport+= [PSCustomObject] @{TestName="Test-AzLocalVmMigrationFailures";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
     Write-Host ""
@@ -2425,7 +2517,7 @@ function Send-ToolTelemetry {
     If ((Get-Service hcisvc2 -ErrorAction SilentlyContinue)) {$AzureLocalServices+="hcisvc2"} else {$AzureLocalServices+="hcisvc"}
     $FailedServices=Test-AzureLocalNodeServices
     If ($FailedServices) {
-        if (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning) {
+        if (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning -and $PSCmdlet.ShouldProcess((($FailedServices.PSComputerName | Sort-Object -Unique) -join ','), "Start required Azure Local services")) {
             Write-Host "Fixing stopped required services for Azure Local that run on all nodes. Est Time is less than two minutes" -ForegroundColor Cyan
             Write-Host ""
             Foreach ($FailedService in $FailedServices) {
@@ -2453,6 +2545,7 @@ function Send-ToolTelemetry {
                 # Wait up to 60 seconds for the service to reach Running
                 $timeout  = [TimeSpan]::FromMinutes(1)
                 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+                $started = $false
 
                 do {
                     Start-Sleep -Seconds 2
@@ -2491,17 +2584,17 @@ function Send-ToolTelemetry {
     if ($failed.MaxPercent -lt 99) {$failed.MaxPercent=$failed.MaxPercent+1}
     If ($failed.CurrentPercent -gt $failed.Threshold -or $failed.MaxPercent -gt $failed.Threshold) {
         $changed=$false
-        If ($FixErrors -and $failed.CurrentPercent -lt 100 -and $failed.CurrentPercent -gt $failed.Threshold) {
+        If ($FixErrors -and $failed.CurrentPercent -lt 100 -and $failed.CurrentPercent -gt $failed.Threshold -and $PSCmdlet.ShouldProcess($failed.StoragePoolName, "Set thin provisioning threshold")) {
             Write-Host "Setting Thin Provisioning Alert Threshold to $($failed.CurrentPercent). Est Time is less than one minute" -ForegroundColor Cyan
             Get-StoragePool | ? IsPrimordial -eq $false | Set-StoragePool -ThinProvisioningAlertThresholds $failed.CurrentPercent -Verbose
             $changed=$true
         }
-        If ($FixWarningsAlso -and $failed.MaxPercent -lt 100 -and !($ErrorOnlyCheck) -and $failed.MaxPercent -gt $failed.Threshold) {
+        If ($FixWarningsAlso -and $failed.MaxPercent -lt 100 -and !($ErrorOnlyCheck) -and $failed.MaxPercent -gt $failed.Threshold -and $PSCmdlet.ShouldProcess($failed.StoragePoolName, "Set thin provisioning threshold to max")) {
             Write-Host "Setting Thin Provisioning Alert Threshold to $($failed.MaxPercent). Est Time is less than one minute" -ForegroundColor Cyan
             Get-StoragePool | ? IsPrimordial -eq $false | Set-StoragePool -ThinProvisioningAlertThresholds $failed.MaxPercent -Verbose
             $changed=$true
         }
-        If ($FixWarningsAlso -and $failed.OptimalPercent -lt 100 -and !($ErrorOnlyCheck) -and $failed.OptimalPercent -lt $failed.Threshold) {
+        If ($FixWarningsAlso -and $failed.OptimalPercent -lt 100 -and !($ErrorOnlyCheck) -and $failed.OptimalPercent -lt $failed.Threshold -and $PSCmdlet.ShouldProcess($failed.StoragePoolName, "Set thin provisioning threshold to optimal")) {
             Write-Host "Setting Thin Provisioning Alert Threshold to Optimal setting of $($failed.OptimalPercent). Est Time is less than one minute" -ForegroundColor Cyan
             Get-StoragePool | ? IsPrimordial -eq $false | Set-StoragePool -ThinProvisioningAlertThresholds $failed.OptimalPercent -Verbose
             $changed=$true
@@ -2546,7 +2639,7 @@ function Send-ToolTelemetry {
     $testReport+= [PSCustomObject] @{TestName="Test-DiskLatencyOutlier";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
     Write-Host ""
     If ((Test-GetHealthFault) -eq $true) {
-        if (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning) {
+        if (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning -and $PSCmdlet.ShouldProcess(($nodes -join ','), "Restart Winmgmt service")) {
             Write-Host "Fixing failed Get-HealthFault command. Est Time is less than two minutes" -ForegroundColor Cyan
             Invoke-Command -ComputerName $nodes -ScriptBlock {
                 Restart-Service Winmgmt -Force
@@ -2562,7 +2655,7 @@ function Send-ToolTelemetry {
     Write-Host ""
     $badModules=Test-MismatchedPSModules
     If ($badModules.count) {
-        if (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning) {
+        if (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning -and $PSCmdlet.ShouldProcess((($badModules.NodeName | Sort-Object -Unique) -join ','), "Fix mismatched PS modules")) {
             Write-Host "Fixing mismatched PS modules...Est time less than $($badModules.count+1) Minutes..."
             $solutionState=(Get-SolutionUpdate -Verbose:$false).State
             if ($solutionState -eq "Installing") {
@@ -2609,12 +2702,11 @@ function Send-ToolTelemetry {
                         Get-InstalledModule -Name Az.Accounts -AllVersions | Where-Object { [version]$_.Version -ne $using:azAccountsVer } | ForEach-Object { Uninstall-Module -Name Az.Accounts -RequiredVersion $_.Version -Force -Verbose }
                     }
                 }
-                if (Test-MismatchedPSModules) {Write-ToHost "Fix mismatched PS modules failed !!!" -Checkmark 4 -Level 4;$testPass=2
-                } else {
-                    $testPass=2
-                    Write-Host "Recommendation: Install proper PS modules for solution version"
-                }
+                if (Test-MismatchedPSModules) {Write-ToHost "Fix mismatched PS modules failed !!!" -Checkmark 4 -Level 4;$testPass=3}
             }
+        } else {
+            $testPass=2
+            Write-Host "Recommendation: Install proper PS modules for solution version"
         }
     }
     $testReport+= [PSCustomObject] @{TestName="Test-MismatchedPSModules";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
@@ -2632,7 +2724,7 @@ function Send-ToolTelemetry {
     If ($ErrorReport -ne $null) {Write-Host ""}
     $controlPlaneVMDown=Test-ControlPlaneVMNetwork
     If ($controlPlaneVMDown) {
-        If (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning) {
+        If (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning -and $PSCmdlet.ShouldProcess(($nodes -join ','), "Restart Control Plane VM")) {
             Write-Host "Rebooting Control Plane VM to fix it's network" -ForegroundColor Cyan
             $CPVM="*-control-plan*"
             $arcHciConfig = Get-ArcHciConfig
@@ -2640,13 +2732,11 @@ function Send-ToolTelemetry {
             Get-VM $CPVM -ComputerName $nodes | Restart-VM -Force -Confirm:$false -Verbose
             $dtime=0
             Write-Host "Waiting for VM to come up"
-            $tcpClient = New-Object System.Net.Sockets.TcpClient
-            $tcpClient.ConnectAsync($controlPlaneIp,6443).Wait(500) | Out-Null
-            while(($tcpClient.Connected) -eq $false -and $dtime -lt 500) {Write-Host "." -NoNewline;sleep 1;$dtime++}
+            while (-not (Test-Connection -ComputerName $controlPlaneIp -Count 1 -Quiet) -and $dtime -lt 500) {Write-Host "." -NoNewline;sleep 1;$dtime++}
             Restart-Service -ComputerName (get-service -ComputerName (GEt-ClusterNode).name "wssdcloudagent" | ? Status -eq Running).MachineName "wssdcloudagent" -Verbose
             Write-Host ""
             $controlPlaneVMDown=Test-ControlPlaneVMNetwork
-            if ($controlPlaneVMDown) {Write-ToHost "Rebooting Control Plane VM did not resolve the issue!!!" -Checkmark 4 -Level 4;$testPass=4
+            if ($controlPlaneVMDown) {Write-ToHost "Rebooting Control Plane VM did not resolve the issue!!!" -Checkmark 4 -Level 4;$testPass=3
             } else {
                 $testPass=0
             } 
@@ -2659,11 +2749,11 @@ function Send-ToolTelemetry {
     Write-Host ""
     $FailedArcIssues=Test-AksArcIssues
     If ($FailedArcIssues) {
-       if (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning) {
+       if (($FixErrors -or $FixWarningsAlso) -and $MasUpdateNotRunning -and $PSCmdlet.ShouldProcess(($nodes -join ','), "Run Invoke-SupportAksArcRemediation")) {
             Write-Host "Fixing failed Test-SupportAksArcKnownIssues. Est Time is less than 60 minutes" -ForegroundColor Cyan
             Invoke-SupportAksArcRemediation
             Sleep 5
-            If (Test-AksArcIssues) {Write-ToHost "Failed to fix failed Test-SupportAksArcKnownIssues!!!" -Level 4 -Checkmark 4;$testpass=3}
+            If (Test-AksArcIssues) {Write-ToHost "Failed to fix failed Test-SupportAksArcKnownIssues!!!" -Level 4 -Checkmark 4;$testPass=3}
         } else {
             $testPass=2
             Write-Host "Recommendation: Please run Invoke-SupportAksArcRemediation to resolve the problem"
@@ -2673,7 +2763,7 @@ function Send-ToolTelemetry {
     Write-Host ""
     $nonCompliantWIMMount=Test-WIMMountFilterDriver
     If ($nonCompliantWIMMount) {
-        If ($FixErrors -or $FixWarningsAlso) {
+        If (($FixErrors -or $FixWarningsAlso) -and $PSCmdlet.ShouldProcess(($nonCompliantWIMMount.NodeName -join ','), "Unload WIMMount filter driver")) {
             Write-Host "Fixing WIMMount filter driver on noncompliant nodes. Est Time is less than one minute" -ForegroundColor Cyan
             Invoke-Command -ComputerName $nonCompliantWIMMount.NodeName -ScriptBlock {
                 Write-Host "Unloading WIMMount filter driver on $env:COMPUTERNAME"
@@ -2739,6 +2829,48 @@ function Send-ToolTelemetry {
     #Write-Host "Waiting for Get Solution Update command to time out"
     #While ((Get-Job "SUJob").State -eq "Running") {Write-Host "." -NoNewline;sleep 5}
     #Write-Host "."
+    If (Test-AzLocalQuorumWitness) {
+        $testPass=1
+        Write-Host "Recommendation: Configure a cluster witness (cloud or file share) for clusters with fewer than five nodes"
+    }
+    $testReport+= [PSCustomObject] @{TestName="Test-AzLocalQuorumWitness";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
+    Write-Host ""
+    If (Test-AzLocalClusterNetworkRoles) {
+        $testPass=2
+        Write-Host "Recommendation: Set the cluster role of networks without an IP address to None"
+    }
+    $testReport+= [PSCustomObject] @{TestName="Test-AzLocalClusterNetworkRoles";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
+    Write-Host ""
+    If (Test-AzLocalRegistration) {
+        $testPass=2
+        Write-Host "Recommendation: Register the cluster with Azure Local and confirm Azure connectivity"
+    }
+    $testReport+= [PSCustomObject] @{TestName="Test-AzLocalRegistration";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
+    Write-Host ""
+    If (Test-AzLocalTimeSync) {
+        $testPass=2
+        Write-Host "Recommendation: Point every node at a reliable NTP source (w32tm /config) and resync"
+    }
+    $testReport+= [PSCustomObject] @{TestName="Test-AzLocalTimeSync";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
+    Write-Host ""
+    If (Test-AzLocalStorageNicConfig) {
+        $testPass=2
+        Write-Host "Recommendation: Enable 9014-byte jumbo frames and RDMA on all storage NICs (Network ATC intents should manage these)"
+    }
+    $testReport+= [PSCustomObject] @{TestName="Test-AzLocalStorageNicConfig";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
+    Write-Host ""
+    If (Test-AzLocalCertificateExpiry) {
+        $testPass=1
+        Write-Host "Recommendation: Renew certificates that expire within 30 days before they lapse"
+    }
+    $testReport+= [PSCustomObject] @{TestName="Test-AzLocalCertificateExpiry";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
+    Write-Host ""
+    If (Test-AzLocalDriverConsistency) {
+        $testPass=1
+        Write-Host "Recommendation: Align BIOS and NIC driver versions to the Support Matrix baseline on all nodes"
+    }
+    $testReport+= [PSCustomObject] @{TestName="Test-AzLocalDriverConsistency";TestResult=@("Passed","Warning","Error","Fix Failed")[$testPass]};$testPass=0
+    Write-Host ""
     $testReport | ft
     Stop-Transcript -ErrorAction SilentlyContinue
     return $testReport
