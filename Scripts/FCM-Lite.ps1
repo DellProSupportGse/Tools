@@ -10,9 +10,6 @@
 .EXAMPLE
     .\FCM-Lite.ps1 -ClusterName CLU01
 #>
-[CmdletBinding()]
-param([string]$ClusterName)
-
 function Invoke-FCM-Lite {
 [CmdletBinding()]
 param([string]$ClusterName)
@@ -1818,5 +1815,3 @@ Write-Log "Managing cluster '$($T.Cluster)'. Select a category on the left."
 
 #endregion
 }
-
-Invoke-FCM-Lite @PSBoundParameters
