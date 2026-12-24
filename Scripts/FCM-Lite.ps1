@@ -14,7 +14,7 @@ function Invoke-FCM-Lite {
 [CmdletBinding()]
 param([string]$ClusterName)
 $ErrorActionPreference = 'Stop'
-$ver = '0.111'
+$ver = '0.144'
 $script:DebugMode = [bool]$PSBoundParameters['Debug']
 
 $script:FcmLogFn = @'
@@ -82,6 +82,7 @@ $StorageSession = @{ CimSession = (Get-ClusterNode -Cluster $T.Cluster | Where-O
 
 $script:NodeJobs = @{}
 $script:ClusterList = @($T.Cluster)
+$script:EventFilter = [pscustomobject]@{ Levels = @('Information', 'Warning', 'Error'); Text = ''; Ids = $null; Hours = 1 }
 
 $script:LoadJobs = @{}
 $script:LoadQueue = [Collections.Generic.Queue[string]]::new()
@@ -120,7 +121,7 @@ function Parse-EventIds($Text) {
 }
 
 function Show-EventFilter($Current) {
-    $f = [Windows.Forms.Form]@{ Text = 'Filter events'; FormBorderStyle = 'FixedDialog'; StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false; ShowInTaskbar = $false; ClientSize = [Drawing.Size]::new(420, 190) }
+    $f = [Windows.Forms.Form]@{ Text = 'Filter events'; FormBorderStyle = 'FixedDialog'; StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false; ShowInTaskbar = $false; ClientSize = [Drawing.Size]::new(420, 240) }
     $levels = @{}
     $x = 12
     foreach ($lv in 'Information', 'Warning', 'Error') {
@@ -131,8 +132,13 @@ function Show-EventFilter($Current) {
     [void]$f.Controls.Add([Windows.Forms.Label]@{ Text = 'Event IDs: 1000, 1200-1210, -1205 (minus removes). Blank = all IDs.'; Location = [Drawing.Point]::new(12, 50); AutoSize = $true })
     $box = [Windows.Forms.TextBox]@{ Location = [Drawing.Point]::new(12, 74); Width = 396; Text = $txt }
     [void]$f.Controls.Add($box)
-    $ok = [Windows.Forms.Button]@{ Text = 'OK'; DialogResult = 'OK'; Location = [Drawing.Point]::new(248, 150) }
-    $cancel = [Windows.Forms.Button]@{ Text = 'Cancel'; DialogResult = 'Cancel'; Location = [Drawing.Point]::new(333, 150) }
+    $ranges = [ordered]@{ 'Last 1 hour' = 1; 'Last 1 day' = 24; 'Last 1 week' = 168; 'Last 4 weeks' = 672; 'All' = 0 }
+    $flow = [Windows.Forms.FlowLayoutPanel]@{ Location = [Drawing.Point]::new(12, 100); Size = [Drawing.Size]::new(396, 60) }
+    $radios = @{}
+    foreach ($k in $ranges.Keys) { $rb = [Windows.Forms.RadioButton]@{ Text = $k; AutoSize = $true; Checked = $(if ($Current) { $Current.Hours -eq $ranges[$k] } else { $ranges[$k] -eq 1 }) }; $radios[$k] = $rb; [void]$flow.Controls.Add($rb) }
+    [void]$f.Controls.Add($flow)
+    $ok = [Windows.Forms.Button]@{ Text = 'OK'; DialogResult = 'OK'; Location = [Drawing.Point]::new(248, 200) }
+    $cancel = [Windows.Forms.Button]@{ Text = 'Cancel'; DialogResult = 'Cancel'; Location = [Drawing.Point]::new(333, 200) }
     $f.Controls.AddRange([Windows.Forms.Control[]]@($ok, $cancel))
     $f.AcceptButton = $ok; $f.CancelButton = $cancel
     $result = $null
@@ -140,7 +146,7 @@ function Show-EventFilter($Current) {
         if ($f.ShowDialog($script:Form) -ne 'OK') { break }
         $picked = @('Information', 'Warning', 'Error' | Where-Object { $levels[$_].Checked })
         if (-not $picked) { Show-Msg 'Select at least one level.' 'Warning'; continue }
-        try { $result = [pscustomobject]@{ Levels = $picked; Text = $box.Text.Trim(); Ids = (Parse-EventIds $box.Text) }; break }
+        try { $result = [pscustomobject]@{ Levels = $picked; Text = $box.Text.Trim(); Ids = (Parse-EventIds $box.Text); Hours = (@($ranges.Keys | Where-Object { $radios[$_].Checked } | ForEach-Object { $ranges[$_] }) + 0)[0] }; break }
         catch { Show-Msg $_.Exception.Message 'Warning' }
     }
     $f.Dispose()
@@ -153,6 +159,34 @@ function Confirm-YesNoCancel($Text) {
     [string]$r
 }
 
+function Select-Folder($Start) {
+    $f = [Windows.Forms.Form]@{ Text = 'Select destination folder'; FormBorderStyle = 'FixedDialog'; StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false; ShowInTaskbar = $false; ClientSize = [Drawing.Size]::new(380, 420) }
+    $tv = [Windows.Forms.TreeView]@{ Location = [Drawing.Point]::new(12, 12); Size = [Drawing.Size]::new(356, 360); HideSelection = $false }
+    $ph = '...'
+    $fill = { param($node)
+        $node.Nodes.Clear()
+        try { foreach ($d in @(Get-ChildItem -LiteralPath $node.Tag -Directory -ErrorAction Stop)) { $c = [Windows.Forms.TreeNode]::new($d.Name); $c.Tag = $d.FullName + '\'; [void]$c.Nodes.Add([Windows.Forms.TreeNode]::new($ph)); [void]$node.Nodes.Add($c) } } catch { }
+    }
+    foreach ($dr in @(Get-PSDrive -PSProvider FileSystem)) { $n = [Windows.Forms.TreeNode]::new($dr.Root); $n.Tag = $dr.Root; [void]$n.Nodes.Add([Windows.Forms.TreeNode]::new($ph)); [void]$tv.Nodes.Add($n) }
+    $tv.Add_BeforeExpand({ param($s, $e) if ($e.Node.Nodes.Count -eq 1 -and $e.Node.Nodes[0].Text -eq $ph) { & $fill $e.Node } })
+    $target = if ($Start -and (Test-Path -LiteralPath $Start -PathType Container)) { (Resolve-Path -LiteralPath $Start).ProviderPath.TrimEnd('\') + '\' }
+    $cur = $tv.Nodes | Where-Object { $target -and $target.StartsWith($_.Tag, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+    while ($cur -and $cur.Tag -ne $target) {
+        if ($cur.Nodes.Count -eq 1 -and $cur.Nodes[0].Text -eq $ph) { & $fill $cur }
+        $cur.Expand()
+        $cur = $cur.Nodes | Where-Object { $target.StartsWith($_.Tag, [StringComparison]::OrdinalIgnoreCase) } | Sort-Object { $_.Tag.Length } -Descending | Select-Object -First 1
+    }
+    if ($cur) { $tv.SelectedNode = $cur; $cur.EnsureVisible() }
+    $ok = [Windows.Forms.Button]@{ Text = 'OK'; DialogResult = 'OK'; Location = [Drawing.Point]::new(210, 382) }
+    $cancel = [Windows.Forms.Button]@{ Text = 'Cancel'; DialogResult = 'Cancel'; Location = [Drawing.Point]::new(295, 382) }
+    $f.Controls.AddRange([Windows.Forms.Control[]]@($tv, $ok, $cancel))
+    $f.AcceptButton = $ok; $f.CancelButton = $cancel
+    $r = $f.ShowDialog($script:Form)
+    $sel = if ($r -eq 'OK' -and $tv.SelectedNode) { [string]$tv.SelectedNode.Tag }
+    $f.Dispose()
+    $sel
+}
+
 function Show-Prompt($Title, $Fields) {
     $count = @($Fields).Count
     $f = [Windows.Forms.Form]@{
@@ -163,13 +197,21 @@ function Show-Prompt($Title, $Fields) {
     $boxes = @()
     for ($i = 0; $i -lt $count; $i++) {
         $fd = $Fields[$i]; $y = 12 + 34 * $i
-        [void]$f.Controls.Add([Windows.Forms.Label]@{ Text = $fd.Label; Location = [Drawing.Point]::new(12, $y + 4); AutoSize = $true })
-        if ($fd.Options) {
+        if (-not $fd.Check) { [void]$f.Controls.Add([Windows.Forms.Label]@{ Text = $fd.Label; Location = [Drawing.Point]::new(12, $y + 4); AutoSize = $true }) }
+        if ($fd.Check) {
+            $box = [Windows.Forms.CheckBox]@{ Location = [Drawing.Point]::new(12, $y + 2); Checked = [bool]$fd.Default; AutoSize = $true; Text = [string]$fd.Label }
+        } elseif ($fd.Options) {
             $box = [Windows.Forms.ComboBox]@{ DropDownStyle = 'DropDownList'; Location = [Drawing.Point]::new(170, $y); Width = 255 }
             $fd.Options | ForEach-Object { [void]$box.Items.Add([string]$_) }
             $box.SelectedIndex = [Math]::Max(0, $box.Items.IndexOf([string]$fd.Default))
         } else {
-            $box = [Windows.Forms.TextBox]@{ Location = [Drawing.Point]::new(170, $y); Width = 255; Text = [string]$fd.Default; UseSystemPasswordChar = [bool]$fd.Password }
+            $box = [Windows.Forms.TextBox]@{ Location = [Drawing.Point]::new(170, $y); Width = $(if ($fd.Browse) { 215 } else { 255 }); Text = [string]$fd.Default; UseSystemPasswordChar = [bool]$fd.Password }
+            if ($fd.Browse) {
+                $browse = [Windows.Forms.Button]@{ Text = '...'; Location = [Drawing.Point]::new(390, $y - 1); Width = 35 }
+                $browse.Tag = $box
+                $browse.Add_Click({ $sel = Select-Folder ([string]$this.Tag.Text); if ($sel) { $this.Tag.Text = $sel } })
+                [void]$f.Controls.Add($browse)
+            }
         }
         [void]$f.Controls.Add($box)
         $boxes += $box
@@ -183,7 +225,7 @@ function Show-Prompt($Title, $Fields) {
     if ($f.ShowDialog($script:Form) -eq 'OK') {
         $res = @{}
         for ($i = 0; $i -lt $count; $i++) {
-            $res[$Fields[$i].Key] = if ($boxes[$i] -is [Windows.Forms.ComboBox]) { [string]$boxes[$i].SelectedItem } else { $boxes[$i].Text }
+            $res[$Fields[$i].Key] = if ($boxes[$i] -is [Windows.Forms.CheckBox]) { [bool]$boxes[$i].Checked } elseif ($boxes[$i] -is [Windows.Forms.ComboBox]) { [string]$boxes[$i].SelectedItem } else { $boxes[$i].Text }
         }
     }
     $f.Dispose()
@@ -203,6 +245,7 @@ function Format-StatusCell($Grid, $e) {
     $applies = $name -match 'State|Status|Health' -or ($name -eq 'Value' -and $Grid.Columns['Property'] -and [string]$row.Cells['Property'].Value -match 'Health|status')
     $v = [string]$e.Value
     $availableStorage = $Grid.Columns['GroupType'] -and [string]$row.Cells['GroupType'].Value -eq 'AvailableStorage'
+    if ($name -eq 'LevelDisplayName') { if ($v -eq 'Warning') { $e.CellStyle.BackColor = [Drawing.Color]::Yellow } elseif ($v -and $v -ne 'Information') { $e.CellStyle.BackColor = [Drawing.Color]::FromArgb(255, 153, 204) }; return }
     if ($applies -and -not $availableStorage -and $v -and $v -notin $good) { $e.CellStyle.BackColor = [Drawing.Color]::Yellow }
 }
 
@@ -355,10 +398,11 @@ function Start-NodeJob($Node, $Kind, $State, $Command) {
         . ([scriptblock]::Create($fcm))
         $ErrorActionPreference = 'Stop'
         Import-Module FailoverClusters
-        if ($cmd -eq 'Drain') {
+        if ($cmd -in 'Drain', 'DrainRestart') {
             Suspend-ClusterNode -Name $n -Drain -Wait -Cluster $c | Out-Null
             $state = (Get-ClusterNode -Name $n -Cluster $c).State
             if ($state -ne 'Paused') { throw "Node $n is '$state' after the drain, not Paused." }
+            if ($cmd -eq 'DrainRestart') { Restart-Computer -ComputerName $n -Force }
         }
         else { Resume-ClusterNode -Name $n -Failback $cmd -Cluster $c | Out-Null }
     }
@@ -615,6 +659,39 @@ function Update-NetDetail([switch]$Force) {
     $tv.EndUpdate()
 }
 
+function Format-EventXml($x) {
+    if (-not $x) { return '' }
+    try { [xml]$d = $x } catch { return [string]$x }
+    $txt = { param($v) if ($v -is [string]) { $v } else { $v.'#text' } }
+    $s = $d.Event.System
+    $out = [Collections.Generic.List[string]]::new()
+    $out.Add("Time:      $($s.TimeCreated.SystemTime)")
+    $out.Add("Node:      $($s.Computer)")
+    $out.Add("Provider:  $($s.Provider.Name)")
+    $out.Add("Event ID:  $(& $txt $s.EventID)")
+    $out.Add("Level:     $($s.Level)")
+    $out.Add("Task:      $($s.Task)")
+    $out.Add("Keywords:  $($s.Keywords)")
+    $out.Add("Channel:   $($s.Channel)")
+    $out.Add("Record ID: $($s.EventRecordID)")
+    $data = @($d.Event.EventData.Data)
+    if ($data.Count) {
+        $out.Add(''); $out.Add('Event data:')
+        foreach ($item in $data) { $out.Add("  $(if ($item.Name) { $item.Name } else { '(unnamed)' }): $($item.'#text')") }
+    } elseif ($d.Event.UserData) {
+        $out.Add(''); $out.Add('User data:')
+        foreach ($child in @($d.Event.UserData.FirstChild.ChildNodes)) { $out.Add("  $($child.LocalName): $($child.InnerText)") }
+    }
+    $out -join "`r`n"
+}
+
+function Update-EventDetail {
+    $r = @($script:ViewGrids['Events'].SelectedRows)[0]
+    if (-not $r) { $script:EventDetail.Text = ''; return }
+    $key = "$([string]$r.Cells['Node'].Value)|$([string]$r.Cells['TimeCreated'].Value)|$([string]$r.Cells['Id'].Value)"
+    $script:EventDetail.Text = Format-EventXml $script:EventXml[$key]
+}
+
 function Set-PoolLayout {
     $script:PoolPanel.SetBounds($script:Tree.Width, $script:Toolbar.Height,
         $script:Form.ClientSize.Width - $script:Tree.Width, $script:Form.ClientSize.Height - $script:Toolbar.Height - $script:Log.Height)
@@ -625,6 +702,7 @@ function Test-Fresh($View) {
 }
 
 function Start-ViewLoad($View) {
+    if ($View -eq 'Events') { $script:EventsLoadStart = [DateTime]::Now; Write-Log 'Events : loading from all Up nodes...' }
     if ($script:LoadJobs.ContainsKey($View)) { $old = $script:LoadJobs[$View]; Stop-Job $old -ErrorAction SilentlyContinue; Remove-Job $old -Force -ErrorAction SilentlyContinue }
     $labels = @{}
     foreach ($k in $script:NodeJobs.Keys) { $labels[$k] = $script:NodeJobs[$k].State }
@@ -653,6 +731,7 @@ function Load-View([switch]$Auto) {
     $v = $script:Views[$script:CurView]
     foreach ($k in $script:ViewGrids.Keys) { $script:ViewGrids[$k].Visible = ($k -eq $script:CurView) -and -not $v.Split }
     $script:NetDetailTree.Visible = ($script:CurView -eq 'Networks')
+    $script:EventDetail.Visible = ($script:CurView -eq 'Events')
     $script:PoolPanel.Visible = [bool]$v.Split
     Set-PoolLayout
     Update-ActionStates
@@ -684,7 +763,7 @@ function Set-RolePollInterval($Rows) {
 
 function Update-RolePoll {
     if (-not $script:RolesMigrating -and -not @($script:NodeJobs.Values | Where-Object { $_.Kind -in 'Drain', 'Resume' }).Count) { $script:RolePollTimer.Stop(); return }
-    if ($script:CurView -eq 'Roles' -and -not $script:LoadJobs.ContainsKey('Roles')) { Load-View }
+    if ($script:CurView -in 'Roles', 'Nodes' -and -not $script:LoadJobs.ContainsKey($script:CurView)) { Load-View }
 }
 
 function Complete-InitItem($Key, $Failed = $false) {
@@ -703,7 +782,9 @@ function Complete-Load {
         Remove-Job $job
         if ($lerr) { Write-Log "Load of $view failed: $(($lerr | ForEach-Object { $_.Exception.Message }) -join ' ')"; Complete-InitItem $view $true; continue }
         $script:ViewLoaded[$view] = [DateTime]::Now
+        if ($view -eq 'Events') { $per = (@($rows | Group-Object Node | Sort-Object Name | ForEach-Object { '{0} {1}' -f $_.Name, $_.Count }) -join ', '); Write-Log ('Events : {0} events in {1:N1} s ({2})' -f @($rows).Count, ([DateTime]::Now - $script:EventsLoadStart).TotalSeconds, $per) }
         Complete-InitItem $view
+        if ($view -eq 'Events') { $script:EventXml = @{}; foreach ($r in @($rows)) { $script:EventXml["$($r.Node)|$($r.TimeCreated)|$($r.Id)"] = [string]$r.Xml }; $rows = @($rows | Select-Object * -ExcludeProperty Xml) }
         if ($script:Views[$view].Split) { Set-GridData $script:PoolGrid $rows; if ($view -eq $script:CurView) { Load-PoolDetails } }
         else { Set-GridData $script:ViewGrids[$view] $rows; if ($view -eq 'Roles') { Set-RolePollInterval $rows }; if ($view -eq 'Networks') { Update-NetIntentState; if ($script:NetDetailForce) { $script:NetDetailForce = $false; Update-NetDetail -Force } } }
     }
@@ -746,6 +827,18 @@ function Toggle-AutoRefresh($Button) {
     if ($script:AutoRefresh) { Load-View }
 }
 
+function Copy-IssuesLink {
+    [Windows.Forms.Clipboard]::SetText('https://github.com/DellProSupportGse/Tools/issues')
+}
+
+function Open-IssuesLink {
+    $url = 'https://github.com/DellProSupportGse/Tools/issues'
+    $core = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).InstallationType -eq 'Server Core'
+    if (-not $core) { try { Start-Process $url -ErrorAction Stop; return } catch { } }
+    Copy-IssuesLink
+    Show-Msg "Link copied to the clipboard:`n$url"
+}
+
 function Build-Buttons($Name) {
     $script:Toolbar.SuspendLayout()
     $script:Toolbar.Controls.Clear()
@@ -761,7 +854,14 @@ function Build-Buttons($Name) {
         if ($a.Requires -eq 'HyperV' -and -not $script:HyperVCluster) { continue }
         $btns.Add((New-Button $(if ($a.Label) { & $a.Label } else { $a.Text }) $a { param($s, $e) Invoke-ViewAction $s.Tag }))
     }
+    $menu = [Windows.Forms.ContextMenuStrip]::new()
+    [void]$menu.Items.Add('Copy link', $null, { Copy-IssuesLink })
+    $link = [Windows.Forms.LinkLabel]@{ Text = 'Have an issue? Click Here'; AutoSize = $true; Margin = [Windows.Forms.Padding]::new(4, 6, 2, 2); ContextMenuStrip = $menu }
+    [void]$link.Links.Add(0, $link.Text.Length, 'https://github.com/DellProSupportGse/Tools/issues')
+    $link.Add_LinkClicked({ Open-IssuesLink })
+    $btns.Add($link)
     $script:Toolbar.Controls.AddRange([Windows.Forms.Control[]]$btns.ToArray())
+    $script:Toolbar.SetFlowBreak([Windows.Forms.Control]$btns[$btns.Count - 2], $true)
     $script:Toolbar.ResumeLayout()
 }
 
@@ -815,6 +915,30 @@ function Show-ValidationPicker {
     $picked = @(foreach ($t in $list.CheckedItems) { [string]$t })
     $f.Dispose()
     $picked
+}
+
+function Start-ClusterLogJob($p) {
+    $script:ClusterLogDir = ([string]$p.Dir).Trim()
+    $script:ClusterLogJob = Start-Job -ArgumentList $T.Cluster, $script:ClusterLogDir, ([int]$p.Min), ([bool]$p.Local) -ScriptBlock {
+        param($c, $d, $m, $local)
+        Import-Module FailoverClusters
+        Get-ClusterLog -Cluster $c -Destination $d -TimeSpan $m -UseLocalTime:$local *>&1 | ForEach-Object { "$_" }
+    }
+    $script:ClusterLogTimer = [Windows.Forms.Timer]@{ Interval = 2000 }
+    $script:ClusterLogTimer.Add_Tick({
+        if ($script:ClusterLogJob.State -in 'Running', 'NotStarted') { return }
+        $script:ClusterLogTimer.Stop()
+        $j = $script:ClusterLogJob; $script:ClusterLogJob = $null
+        $out = @(Receive-Job $j -ErrorVariable jerr -ErrorAction SilentlyContinue)
+        $err = @($jerr | ForEach-Object { $_.Exception.Message }) -join ' '
+        $ok = $j.State -eq 'Completed' -and -not $jerr
+        Remove-Job $j -Force -ErrorAction SilentlyContinue
+        foreach ($line in @($out | Where-Object { $_ })) { Write-Log "Cluster log : $line" }
+        if ($ok) { Write-Log "Cluster log generated in '$($script:ClusterLogDir)'." } else { Write-Log "Cluster log FAILED: $err" }
+    })
+    $script:ClusterLogTimer.Start()
+    $script:ActionAsync = $true
+    Write-Log 'Generating cluster log. Please Wait....'
 }
 
 function Start-Validation($Name) {
@@ -1374,14 +1498,23 @@ $script:Views = [ordered]@{
                 New-Cluster -Name $p.Name -Node @($p.Nodes -split ',' | ForEach-Object { $_.Trim() }) -StaticAddress $p.IP | Out-Null
             } }
             @{ Text = 'Generate cluster log...'; Run = { param($n)
-                $p = Read-Input 'Cluster log' @(@{ Key = 'Dir'; Label = 'Destination folder'; Default = $env:TEMP }, @{ Key = 'Min'; Label = 'Minutes of history'; Default = '60' })
-                Get-ClusterLog -Cluster $T.Cluster -Destination $p.Dir -TimeSpan $p.Min | Out-Null
+                $p = Read-Input 'Cluster log' @(@{ Key = 'Dir'; Label = 'Destination folder'; Default = [Environment]::GetFolderPath('MyDocuments'); Browse = $true }, @{ Key = 'Min'; Label = 'Minutes of history'; Default = '1440' }, @{ Key = 'Local'; Label = 'Use local time'; Check = $true; Default = $false })
+                Start-ClusterLogJob $p
             } }
         )
     }
 
     'Nodes' = @{
-        Load = { Get-ClusterNode @T | Select-Object Name, @{ n = 'State'; e = { if ($script:NodeJobs.ContainsKey($_.Name)) { $script:NodeJobs[$_.Name].State } else { $_.State } } }, Id, NodeWeight, DynamicWeight }
+        Load = { Get-ClusterNode @T | Select-Object Name, @{ n = 'State'; e = {
+            $job = if ($script:NodeJobs.ContainsKey($_.Name)) { [string]$script:NodeJobs[$_.Name].State }
+            $dErr = [string]$_.DrainErrorCode; $fErr = [string]$_.FailbackErrorCode
+            if ($job -in 'Draining', 'Resuming') { $job }
+            elseif ([string]$_.DrainStatus -eq 'InProgress') { 'Draining' }
+            elseif ($dErr -notin '', '0') { 'Drain Failed' }
+            elseif ([string]$_.FailbackStatus -eq 'InProgress') { 'Resuming' }
+            elseif ([string]$_.FailbackStatus -ne 'InProgress' -and $fErr -notin '', '0') { 'Resume Failed' }
+            else { [string]$_.State }
+        } }, Id, NodeWeight, DynamicWeight }
         Actions = @(
             @{ Text = 'Pause'; Sel = $true; Enabled = { -not ((Get-SelNodeState) -eq 'Paused' -or (Test-NodeBusy (Get-SelName) 'Drain')) }; Run = { param($n)
                 if ((Confirm-YesNoCancel "Drain roles from $n before pausing?") -eq 'Yes') { Start-Drain $n }
@@ -1394,8 +1527,22 @@ $script:Views = [ordered]@{
             } }
             @{ Text = 'Start node'; Sel = $true; Run = { param($n) Start-ClusterNode -Name $n @T | Out-Null } }
             @{ Text = 'Stop node'; Sel = $true; Run = { param($n)
-                Confirm-Yes "Stop the cluster service on $n?"
-                Stop-ClusterNode -Name $n @T | Out-Null
+                $name = [string]$script:ViewGrids['Nodes'].CurrentRow.Cells['Name'].Value
+                Confirm-Yes "Stop the cluster service on '$name'?"
+                Stop-ClusterNode -Name $name @T | Out-Null
+            } }
+            @{ Text = 'Restart node'; Sel = $true; Run = { param($n)
+                $row = $script:ViewGrids['Nodes'].CurrentRow
+                $name = [string]$row.Cells['Name'].Value
+                if ([string]$row.Cells['State'].Value -ne 'Paused') {
+                    if ((Confirm-YesNoCancel "'$name' is not paused. Pause and drain it before restarting?") -eq 'Yes') {
+                        Write-Log "Restart... : pausing and draining $name before restart"
+                        Start-NodeJob $name 'Drain' 'Draining' 'DrainRestart'
+                        return
+                    }
+                }
+                Confirm-Yes "Restart '$name' now? The node will be restarted immediately."
+                Restart-Computer -ComputerName $name -Force
             } }
             @{ Text = 'Evict node'; Sel = $true; Run = { param($n)
                 Confirm-Yes "Evict $n from the cluster? This cannot be undone without re-adding the node."
@@ -1720,16 +1867,36 @@ $script:Views = [ordered]@{
         Load = { $f = $script:EventFilter; $lvls = @(if ($f) { $f.Levels })
             $fh = @{ LogName = 'Microsoft-Windows-FailoverClustering/Operational' }
             if ($lvls.Count -gt 0 -and $lvls.Count -lt 3) { $fh.Level = @($lvls | ForEach-Object { switch ($_) { 'Information' { 4 } 'Warning' { 3 } 'Error' { 2 } } }) }
-            $rows = @(Get-WinEvent -FilterHashtable $fh -MaxEvents 1000 -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ TimeCreated = $_.TimeCreated; Id = $_.Id; LevelDisplayName = $_.LevelDisplayName; Message = ($_.Message -split '\r?\n')[0] } })
+            $nodes = @(Get-ClusterNode @T | Where-Object State -eq 'Up' | ForEach-Object { $_.Name })
+            $so = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 600000
+            $levelList = if ($fh.Level) { @($fh.Level) } else { @(1, 2, 3, 4) }; $fh.Remove('Level')
+            $hours = if ($f) { [int]$f.Hours } else { 0 }
+            if ($hours -gt 0) {
+                $newest = @(Invoke-Command -ComputerName $nodes -ThrottleLimit 16 -SessionOption $so -ArgumentList $fh -ErrorAction SilentlyContinue -ScriptBlock {
+                    param($h) Get-WinEvent -FilterHashtable $h -MaxEvents 1 -ErrorAction SilentlyContinue | ForEach-Object { $_.TimeCreated } })
+                $latest = ($newest | Measure-Object -Maximum).Maximum
+                if ($latest) { $fh.StartTime = $latest.AddHours(-$hours) }
+            }
+            if (-not $nodes) { Write-Error 'No Up nodes were found for the Events query.' }
+            $rows = @(Invoke-Command -ComputerName $nodes -ThrottleLimit 16 -SessionOption $so -ArgumentList $fh, $levelList -ErrorAction SilentlyContinue -ErrorVariable ie -ScriptBlock {
+                param($h, $levels)
+                $targets = if ($levels) { $levels } else { @($null) }
+                foreach ($lv in $targets) {
+                    $q = $h.Clone()
+                    if ($null -ne $lv) { $q.Level = [int]$lv }
+                    Get-WinEvent -FilterHashtable $q -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ TimeCreated = $_.TimeCreated; Node = $env:COMPUTERNAME; Id = $_.Id; LevelDisplayName = $_.LevelDisplayName; Message = ($_.Message -split '\r?\n')[0]; Xml = $_.ToXml() } }
+                }
+            })
+            if (-not $rows -and $ie) { Write-Error ('Events query failed: ' + (($ie | ForEach-Object { $_.Exception.Message }) -join ' ')) }
             if ($f -and $f.Ids) {
                 $inc = @($f.Ids.Include); $exc = @($f.Ids.Exclude)
                 $rows = @($rows | Where-Object { $id = $_.Id; ((-not $inc.Count) -or (@($inc | Where-Object { $id -ge $_.Lo -and $id -le $_.Hi }).Count -gt 0)) -and -not (@($exc | Where-Object { $id -ge $_.Lo -and $id -le $_.Hi }).Count -gt 0) })
             }
-            $rows }
+            @($rows | Sort-Object TimeCreated -Descending) }
         Actions = @(
             @{ Text = 'Filter...'; Run = { param($n)
                 $r = Show-EventFilter $script:EventFilter
-                if ($r) { $script:EventFilter = if ($r.Text -or @($r.Levels).Count -lt 3) { $r } else { $null }; Set-GridData $script:ViewGrids['Events'] @() }
+                if ($r) { $script:EventFilter = if ($r.Text -or @($r.Levels).Count -lt 3 -or $r.Hours -gt 0) { $r } else { $null }; Set-GridData $script:ViewGrids['Events'] @() }
             } }
             @{ Text = 'Clear Filter'; Enabled = { [bool]$script:EventFilter }; Run = { param($n) $script:EventFilter = $null; Set-GridData $script:ViewGrids['Events'] @() } }
         )
@@ -1747,11 +1914,14 @@ $script:ViewGrids['Roles'].MultiSelect = $true
 $script:ViewGrids['Roles'].Add_SelectionChanged({ Update-ActionLabels })
 $script:ViewGrids['Nodes'].Add_SelectionChanged({ Update-ActionStates })
 $script:NetDetailTree = [Windows.Forms.TreeView]@{ Dock = 'Bottom'; Height = 220; Visible = $false; HideSelection = $true }
+$script:EventDetail = [Windows.Forms.TextBox]@{ Dock = 'Bottom'; Height = 200; Multiline = $true; ReadOnly = $true; ScrollBars = 'Vertical'; Visible = $false; Font = [Drawing.Font]::new('Consolas', 9) }
+$script:EventXml = @{}
 $script:NetDetailCollapsed = @{}; $script:NetDetailKey = $null; $script:NetDetailForce = $false
 $script:NetDetailTree.Add_BeforeSelect({ param($s, $e) $e.Cancel = $true })
 $script:NetDetailTree.Add_AfterCollapse({ param($s, $e) $script:NetDetailCollapsed[[string]$e.Node.Tag] = $true })
 $script:NetDetailTree.Add_AfterExpand({ param($s, $e) [void]$script:NetDetailCollapsed.Remove([string]$e.Node.Tag) })
 $script:ViewGrids['Networks'].Add_SelectionChanged({ Update-NetDetail })
+$script:ViewGrids['Events'].Add_SelectionChanged({ Update-EventDetail })
 $script:PoolGrid = New-Grid
 $script:SumGrid = New-Grid
 $script:VDGrid = New-Grid
@@ -1788,11 +1958,12 @@ $script:PoolPanel = [Windows.Forms.Panel]@{ Dock = 'None'; Visible = $false }
 $script:Tabs.Add_SelectedIndexChanged({ Build-Buttons $script:CurView })
 
 $script:Log = [Windows.Forms.TextBox]@{ Dock = 'Bottom'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Vertical'; Height = 120; Font = [Drawing.Font]::new('Consolas', 9) }
-$script:Toolbar = [Windows.Forms.FlowLayoutPanel]@{ Dock = 'Top'; Height = 84; Padding = [Windows.Forms.Padding]::new(4) }
+$script:Toolbar = [Windows.Forms.FlowLayoutPanel]@{ Dock = 'Top'; Height = 104; Padding = [Windows.Forms.Padding]::new(4) }
 $script:Tree = [Windows.Forms.TreeView]@{ Dock = 'Left'; Width = 190; HideSelection = $false }
 $tree = $script:Tree
 
-foreach ($k in $script:Views.Keys) { [void]$tree.Nodes.Add($k) }
+$script:HasStoragePools = [bool](Get-StoragePool -IsPrimordial $false @StorageSession -ErrorAction SilentlyContinue)
+foreach ($k in $script:Views.Keys) { if ($script:HasStoragePools -or $k -notin 'Storage Pools', 'Storage Jobs') { [void]$tree.Nodes.Add($k) } }
 $script:AutoRefresh = $false
 $script:AutoTimer = [Windows.Forms.Timer]@{ Interval = 30000 }
 $script:AutoTimer.Add_Tick({ try { $script:NetDetailForce = $true; Load-View } catch { Write-TickError $_ } })
@@ -1803,12 +1974,12 @@ $tree.Add_AfterSelect({ param($s, $e) Set-View $e.Node.Text })
 $script:Form.Add_Shown({
     Set-View $tree.Nodes[0].Text; $tree.SelectedNode = $tree.Nodes[0]
     $script:InitPending = @{ $tree.Nodes[0].Text = $true; __NodeLoad = $true }
-    foreach ($k in $script:Views.Keys) { if ($k -notin @($tree.Nodes[0].Text, 'Storage Pools', 'Networks')) { $script:LoadQueue.Enqueue($k); $script:InitPending[$k] = $true } }
+    foreach ($k in @($tree.Nodes | ForEach-Object { $_.Text })) { if ($k -notin @($tree.Nodes[0].Text, 'Storage Pools', 'Networks', 'Events')) { $script:LoadQueue.Enqueue($k); $script:InitPending[$k] = $true } }
     $script:LoadQueue.Enqueue('__NodeLoad')
     Pump-LoadQueue
 })
 
-[void]$script:Form.Controls.AddRange([Windows.Forms.Control[]](@($script:ViewGrids.Values) + @($script:NetDetailTree, $script:PoolPanel, $script:Log, $script:Toolbar, $tree)))
+[void]$script:Form.Controls.AddRange([Windows.Forms.Control[]](@($script:ViewGrids.Values) + @($script:NetDetailTree, $script:EventDetail, $script:PoolPanel, $script:Log, $script:Toolbar, $tree)))
 $script:Form.Add_Resize({ Set-PoolLayout })
 Write-Log "Managing cluster '$($T.Cluster)'. Select a category on the left."
 [void][Windows.Forms.Application]::Run($script:Form)
