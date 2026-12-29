@@ -14,7 +14,7 @@ function Invoke-FCM-Lite {
 [CmdletBinding()]
 param([string]$ClusterName)
 $ErrorActionPreference = 'Stop'
-$ver = '0.144'
+$ver = '0.162'
 $script:DebugMode = [bool]$PSBoundParameters['Debug']
 
 $script:FcmLogFn = @'
@@ -59,7 +59,7 @@ $script:FcmCmdNames = 'Start-ClusterGroup', 'Stop-ClusterGroup', 'Move-ClusterGr
     'Add-ClusterResource', 'Add-ClusterResourceDependency', 'Remove-ClusterResourceDependency', 'Remove-ClusterSharedVolume',
     'Add-ClusterSharedVolume', 'Move-ClusterSharedVolume', 'Set-ClusterQuorum', 'New-Cluster', 'Test-Cluster',
     'New-VirtualDisk', 'Add-PhysicalDisk', 'Remove-PhysicalDisk', 'Set-PhysicalDisk', 'Reset-PhysicalDisk', 'Set-StoragePool',
-    'Remove-StoragePool', 'Remove-VirtualDisk', 'Repair-VirtualDisk', 'Set-NetIntentRetryState', 'Set-ClusterParameter', 'Set-NetIntent'
+    'Remove-StoragePool', 'Remove-VirtualDisk', 'Repair-VirtualDisk', 'Set-NetIntentRetryState', 'Set-ClusterParameter', 'Set-NetIntent', 'New-Volume'
 $script:FcmPrelude = $script:FcmLogFn + "`n" + (($script:FcmCmdNames | ForEach-Object { $script:FcmProxyTemplate -replace 'NAME', $_ }) -join "`n")
 . ([scriptblock]::Create($script:FcmPrelude))
 Write-FcmLog "FCM-Lite v$ver started"
@@ -69,6 +69,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 }
 if (-not (Get-Module -ListAvailable -Name FailoverClusters)) { Install-WindowsFeature -Name RSAT-Clustering-PowerShell | Out-Null }
 Import-Module FailoverClusters
+Import-Module Storage -ErrorAction SilentlyContinue
 if (Get-Module -ListAvailable -Name NetworkATC) { Import-Module NetworkATC }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
@@ -194,7 +195,7 @@ function Show-Prompt($Title, $Fields) {
         MaximizeBox = $false; MinimizeBox = $false; ShowInTaskbar = $false
         ClientSize = [Drawing.Size]::new(440, 56 + 34 * $count)
     }
-    $boxes = @()
+    $boxes = @(); $unitBoxes = @{}
     for ($i = 0; $i -lt $count; $i++) {
         $fd = $Fields[$i]; $y = 12 + 34 * $i
         if (-not $fd.Check) { [void]$f.Controls.Add([Windows.Forms.Label]@{ Text = $fd.Label; Location = [Drawing.Point]::new(12, $y + 4); AutoSize = $true }) }
@@ -205,7 +206,7 @@ function Show-Prompt($Title, $Fields) {
             $fd.Options | ForEach-Object { [void]$box.Items.Add([string]$_) }
             $box.SelectedIndex = [Math]::Max(0, $box.Items.IndexOf([string]$fd.Default))
         } else {
-            $box = [Windows.Forms.TextBox]@{ Location = [Drawing.Point]::new(170, $y); Width = $(if ($fd.Browse) { 215 } else { 255 }); Text = [string]$fd.Default; UseSystemPasswordChar = [bool]$fd.Password }
+            $box = [Windows.Forms.TextBox]@{ Location = [Drawing.Point]::new(170, $y); Width = $(if ($fd.Units) { 180 } elseif ($fd.Browse) { 215 } else { 255 }); Text = [string]$fd.Default; UseSystemPasswordChar = [bool]$fd.Password }
             if ($fd.Browse) {
                 $browse = [Windows.Forms.Button]@{ Text = '...'; Location = [Drawing.Point]::new(390, $y - 1); Width = 35 }
                 $browse.Tag = $box
@@ -214,6 +215,12 @@ function Show-Prompt($Title, $Fields) {
             }
         }
         [void]$f.Controls.Add($box)
+        if ($fd.Units) {
+            $u = [Windows.Forms.ComboBox]@{ DropDownStyle = 'DropDownList'; Location = [Drawing.Point]::new(356, $y); Width = 70 }
+            $fd.Units | ForEach-Object { [void]$u.Items.Add([string]$_) }
+            $u.SelectedIndex = [Math]::Max(0, $u.Items.IndexOf([string]$fd.UnitDefault))
+            $unitBoxes[$i] = $u; [void]$f.Controls.Add($u)
+        }
         $boxes += $box
     }
     $ok = [Windows.Forms.Button]@{ Text = 'OK'; DialogResult = 'OK'; Location = [Drawing.Point]::new(268, 22 + 34 * $count) }
@@ -226,6 +233,7 @@ function Show-Prompt($Title, $Fields) {
         $res = @{}
         for ($i = 0; $i -lt $count; $i++) {
             $res[$Fields[$i].Key] = if ($boxes[$i] -is [Windows.Forms.CheckBox]) { [bool]$boxes[$i].Checked } elseif ($boxes[$i] -is [Windows.Forms.ComboBox]) { [string]$boxes[$i].SelectedItem } else { $boxes[$i].Text }
+            if ($Fields[$i].Units) { $res[$Fields[$i].UnitKey] = [string]$unitBoxes[$i].SelectedItem }
         }
     }
     $f.Dispose()
@@ -264,7 +272,10 @@ function Set-GridData($Grid, $Rows) {
             [void]$dt.Rows.Add($row)
         }
     }
+    $sortCol = if ($Grid.SortedColumn) { $Grid.SortedColumn.Name }
+    $sortDesc = $Grid.SortOrder -eq [Windows.Forms.SortOrder]::Descending
     $Grid.DataSource = $dt
+    if ($sortCol -and $Grid.Columns[$sortCol]) { $Grid.Sort($Grid.Columns[$sortCol], $(if ($sortDesc) { [ComponentModel.ListSortDirection]::Descending } else { [ComponentModel.ListSortDirection]::Ascending })) }
     if ($Grid.Rows.Count) {
         $picked = @()
         if ($keyCol -and $oldKeys) {
@@ -1121,10 +1132,22 @@ function Show-VmDialog($Vm, $Cur) {
     [void]$netPage.Controls.Add($addNic)
 
     $diskPage = $pages.Disks
-    $dExisting = [Windows.Forms.CheckedListBox]@{ Location = [Drawing.Point]::new(12, 10); Size = [Drawing.Size]::new(520, 160); CheckOnClick = $true }
+    $dExisting = [Windows.Forms.ListBox]@{ Location = [Drawing.Point]::new(12, 10); Size = [Drawing.Size]::new(520, 160) }
+    $dMarked = [Collections.Generic.HashSet[int]]::new()
     foreach ($d in @($Cur.Disks)) { [void]$dExisting.Items.Add($d.Label) }
     [void]$diskPage.Controls.Add($dExisting)
-    [void]$diskPage.Controls.Add([Windows.Forms.Label]@{ Text = 'Check a disk to remove it when you click OK.'; Location = [Drawing.Point]::new(12, 176); AutoSize = $true })
+    $dRemBtn = [Windows.Forms.Button]@{ Text = 'Remove Disk'; Location = [Drawing.Point]::new(12, 176); AutoSize = $true; Enabled = $false }
+    $dRemBtn.Add_Click({
+        $i = $dExisting.SelectedIndex
+        if ($dMarked.Remove($i)) { $dExisting.Items[$i] = $Cur.Disks[$i].Label } else { [void]$dMarked.Add($i); $dExisting.Items[$i] = "$($Cur.Disks[$i].Label)  (removed on OK)" }
+        $dRemBtn.Text = if ($dMarked.Contains($i)) { 'Keep Disk' } else { 'Remove Disk' }
+    })
+    $dExisting.Add_SelectedIndexChanged({
+        $dRemBtn.Enabled = $dExisting.SelectedIndex -ge 0
+        $dRemBtn.Text = if ($dMarked.Contains($dExisting.SelectedIndex)) { 'Keep Disk' } else { 'Remove Disk' }
+    })
+    [void]$diskPage.Controls.Add($dRemBtn)
+    [void]$diskPage.Controls.Add([Windows.Forms.Label]@{ Text = 'Removes the selected disk from the VM when you click OK. The VHDX file is kept.'; Location = [Drawing.Point]::new(130, 180); AutoSize = $true })
     [void]$diskPage.Controls.Add([Windows.Forms.Label]@{ Text = 'VHD/VHDX path'; Location = [Drawing.Point]::new(12, 206); AutoSize = $true })
     $dPath = [Windows.Forms.TextBox]@{ Location = [Drawing.Point]::new(120, 203); Width = 410 }
     [void]$diskPage.Controls.Add($dPath)
@@ -1184,8 +1207,7 @@ function Show-VmDialog($Vm, $Cur) {
     if ($addAdapters) { $set.AddAdapters = $addAdapters }
     if ((@($kept | ForEach-Object { "$($_.Name)|$($_.Switch)|$($_.Vlan)" }) -join ';') -ne (@($Cur.Adapters | ForEach-Object { "$($_.Name)|$($_.Switch)|$($_.Vlan)" }) -join ';')) { $set.Adapters = $kept }
     $removeDisks = @()
-    for ($i = 0; $i -lt $dExisting.Items.Count; $i++) {
-        if (-not $dExisting.GetItemChecked($i)) { continue }
+    foreach ($i in @($dMarked | Sort-Object)) {
         $d = $Cur.Disks[$i]
         if ($d.ControllerType -eq 'IDE' -and -not $off) { throw "IDE disk '$($d.Path)' can only be removed while $Vm is Off." }
         $removeDisks += @{ ControllerType = $d.ControllerType; ControllerNumber = $d.ControllerNumber; ControllerLocation = $d.ControllerLocation }
@@ -1465,6 +1487,68 @@ function Show-DiskPicker($Disks) {
     $picked
 }
 
+function Get-VdUsers($VdName) {
+    $vd = Get-VirtualDisk -FriendlyName $VdName @StorageSession
+    $vols = @($vd | Get-Disk | Get-Partition | ForEach-Object { $_.AccessPaths } | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') + '\' })
+    if (-not $vols) { throw "Could not determine the volume path for '$VdName', so removal is blocked." }
+    $users = @()
+    foreach ($node in @(Get-ClusterNode @T | ForEach-Object { $_.Name })) {
+        $vms = @(Invoke-Command -ComputerName $node -ErrorAction Stop -ScriptBlock {
+            Get-VM | ForEach-Object {
+                $vm = $_
+                $paths = @($vm.Path, $vm.SmartPagingFilePath, $vm.SnapshotFileLocation) + @(Get-VMHardDiskDrive -VM $vm | ForEach-Object { $_.Path })
+                [pscustomobject]@{ VM = $vm.Name; State = [string]$vm.State; Paths = @($paths | Where-Object { $_ }) }
+            }
+        })
+        foreach ($vm in $vms) { foreach ($path in $vm.Paths) { foreach ($vp in $vols) { if ($path.StartsWith($vp, [StringComparison]::OrdinalIgnoreCase)) { $users += "$($vm.VM) ($($vm.State)) on $node : $path" } } } }
+    }
+    $users
+}
+
+function Show-NewVmDialog {
+    $nodes = @(Get-ClusterNode @T | Where-Object State -eq 'Up' | ForEach-Object { $_.Name })
+    if (-not $nodes) { throw 'No Up nodes are available.' }
+    $bestNode = if ($script:NodeLoad) { @(Get-BestNode @($script:NodeLoad | Where-Object { $_.Node -in $nodes }))[0].Node }
+    if (-not $bestNode) { $bestNode = $nodes[0] }
+    $csvs = @(Get-ClusterSharedVolume @T | ForEach-Object { [pscustomobject]@{ Path = [string]$_.SharedVolumeInfo.FriendlyVolumeName; Free = [math]::Round([double]$_.SharedVolumeInfo.Partition.FreeSpace / 1GB, 1) } } | Sort-Object Free -Descending)
+    if (-not $csvs) { throw 'No Cluster Shared Volumes are available.' }
+    $f = [Windows.Forms.Form]@{ Text = 'New VM'; FormBorderStyle = 'FixedDialog'; StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false; ShowInTaskbar = $false; ClientSize = [Drawing.Size]::new(470, 292) }
+    $lbl = { param($t, $y) [void]$f.Controls.Add([Windows.Forms.Label]@{ Text = $t; Location = [Drawing.Point]::new(12, $y + 4); AutoSize = $true }) }
+    & $lbl 'VM name' 14
+    $name = [Windows.Forms.TextBox]@{ Location = [Drawing.Point]::new(150, 12); Width = 300 }
+    & $lbl 'Target node' 46
+    $node = [Windows.Forms.ComboBox]@{ DropDownStyle = 'DropDownList'; Location = [Drawing.Point]::new(150, 44); Width = 300 }
+    $nodes | ForEach-Object { [void]$node.Items.Add($_) }
+    $node.SelectedItem = $bestNode
+    & $lbl 'Virtual switch' 78
+    $sw = [Windows.Forms.ComboBox]@{ DropDownStyle = 'DropDownList'; Location = [Drawing.Point]::new(150, 76); Width = 300 }
+    & $lbl 'Storage (CSV)' 110
+    $csv = [Windows.Forms.ComboBox]@{ DropDownStyle = 'DropDownList'; Location = [Drawing.Point]::new(150, 108); Width = 300 }
+    $csvs | ForEach-Object { [void]$csv.Items.Add(('{0}  ({1} GB free)' -f $_.Path, $_.Free)) }
+    $csv.SelectedIndex = 0
+    & $lbl 'Disk size (GB)' 142
+    $size = [Windows.Forms.TextBox]@{ Location = [Drawing.Point]::new(150, 140); Width = 80; Text = '127' }
+    & $lbl 'Generation' 174
+    $gen = [Windows.Forms.ComboBox]@{ DropDownStyle = 'DropDownList'; Location = [Drawing.Point]::new(150, 172); Width = 120 }
+    [void]$gen.Items.Add('Generation 2'); [void]$gen.Items.Add('Generation 1'); $gen.SelectedIndex = 0
+    $loadSw = {
+        $sw.Items.Clear()
+        try { foreach ($s in @(Invoke-Command -ComputerName ([string]$node.SelectedItem) -ScriptBlock { Get-VMSwitch | ForEach-Object { $_.Name } } -ErrorAction Stop)) { [void]$sw.Items.Add([string]$s) } } catch { }
+        if ($sw.Items.Count) { $sw.SelectedIndex = 0 }
+    }
+    & $loadSw
+    $node.Add_SelectedIndexChanged({ & $loadSw })
+    $chk = [Windows.Forms.CheckBox]@{ Text = 'Open VM settings on creation'; Checked = $true; AutoSize = $true; Location = [Drawing.Point]::new(12, 228) }
+    $ok = [Windows.Forms.Button]@{ Text = 'OK'; DialogResult = 'OK'; Location = [Drawing.Point]::new(310, 252) }
+    $cancel = [Windows.Forms.Button]@{ Text = 'Cancel'; DialogResult = 'Cancel'; Location = [Drawing.Point]::new(395, 252) }
+    $f.Controls.AddRange([Windows.Forms.Control[]]@($name, $node, $sw, $csv, $size, $gen, $chk, $ok, $cancel))
+    $f.AcceptButton = $ok; $f.CancelButton = $cancel
+    if ($f.ShowDialog($script:Form) -ne 'OK') { $f.Dispose(); throw 'CANCELLED' }
+    $res = [pscustomobject]@{ Name = $name.Text.Trim(); Node = [string]$node.SelectedItem; Switch = [string]$sw.SelectedItem; Csv = [string]$csvs[$csv.SelectedIndex].Path; SizeGB = $size.Text.Trim(); Gen = $(if ($gen.SelectedIndex -eq 1) { 1 } else { 2 }); OpenSettings = $chk.Checked }
+    $f.Dispose()
+    $res
+}
+
 $script:GlobalActions = @(
     @{ Text = 'Connect to cluster...'; Sel = $false; Run = {
         param($n)
@@ -1633,8 +1717,37 @@ $script:Views = [ordered]@{
                 Add-ClusterFileServerRole -Name $p.Name -StaticAddress $p.IP @T | Out-Null
             } }
             @{ Text = 'New VM role...'; Run = { param($n)
-                $p = Read-Input 'Virtual machine role' @(@{ Key = 'VM'; Label = 'Hyper-V VM name' })
-                Add-ClusterVirtualMachineRole -VMName $p.VM @T | Out-Null
+                $v = Show-NewVmDialog
+                if ($v.Name -notmatch '^[^\\/:*?"<>|]{1,64}$') { throw 'Enter a valid VM name.' }
+                $sizeGB = 0
+                if (-not [int]::TryParse($v.SizeGB, [ref]$sizeGB) -or $sizeGB -lt 1) { throw 'Disk size must be a whole number of GB.' }
+                if (-not $v.Switch) { throw "No virtual switch is available on $($v.Node)." }
+                Write-Log "New VM role... : creating '$($v.Name)' on $($v.Node) (Generation $($v.Gen), 4 vCPU, 1 GB memory, $sizeGB GB thin disk on $($v.Csv))"
+                $dir = Join-Path $v.Csv $v.Name
+                $made = Invoke-Command -ComputerName $v.Node -ArgumentList $v, $sizeGB, $dir -ErrorAction Stop -ScriptBlock {
+                    param($v, $sizeGB, $dir)
+                    $dirMade = -not (Test-Path $dir)
+                    $vmMade = $false
+                    try {
+                        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                        New-VM -Name $v.Name -Generation $v.Gen -MemoryStartupBytes 1GB -Path $v.Csv -NewVHDPath (Join-Path $dir "$($v.Name).vhdx") -NewVHDSizeBytes ([uint64]$sizeGB * 1GB) -SwitchName $v.Switch | Out-Null
+                        $vmMade = $true
+                        Set-VMProcessor -VMName $v.Name -Count 4
+                        Set-VMMemory -VMName $v.Name -DynamicMemoryEnabled $false -StartupBytes 1GB
+                        [pscustomobject]@{ DirMade = $dirMade }
+                    } catch {
+                        if ($vmMade) { Remove-VM -Name $v.Name -Force -ErrorAction SilentlyContinue }
+                        if ($dirMade) { Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue }
+                        throw
+                    }
+                }
+                try { Add-ClusterVirtualMachineRole -VMName $v.Name @T | Out-Null }
+                catch {
+                    Invoke-Command -ComputerName $v.Node -ArgumentList $v.Name, $dir, $made.DirMade -ScriptBlock { param($n, $d, $dm) Remove-VM -Name $n -Force -ErrorAction SilentlyContinue; if ($dm) { Remove-Item -Path $d -Recurse -Force -ErrorAction SilentlyContinue } }
+                    throw
+                }
+                Write-Log "New VM role... : '$($v.Name)' created on $($v.Node) and added to the cluster."
+                if ($v.OpenSettings) { Show-VmSettings $v.Name }
             } }
             @{ Text = 'New generic service role...'; Run = { param($n)
                 $p = Read-Input 'Generic service role' @(@{ Key = 'Svc'; Label = 'Windows service name' })
@@ -1760,11 +1873,13 @@ $script:Views = [ordered]@{
         Load = { Get-ClusterSharedVolume @T | Select-Object Name, State, @{ n = 'OwnerNode'; e = { $_.OwnerNode.Name } }, @{ n = 'Volume'; e = { $_.SharedVolumeInfo.FriendlyVolumeName } } }
         Actions = @(
             @{ Text = 'Add available disks'; Run = { param($n)
-                $disks = @(Get-ClusterAvailableDisk @T)
-                if (-not $disks) { Write-Log 'No Available Disks to Cluster'; return }
-                $pick = @(Show-DiskPicker $disks)
+                $avail = @(Get-ClusterAvailableDisk @T | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; Kind = 'Disk'; Item = $_ } })
+                $stor = @(Get-ClusterResource @T | Where-Object { $_.OwnerGroup.Name -eq 'Available Storage' -and $_.ResourceType -in 'Physical Disk', 'Cluster Virtual Disk' } | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; Kind = 'Resource'; Item = $_ } })
+                $cands = @($avail + $stor)
+                if (-not $cands) { Write-Log 'No Available Disks to Cluster'; return }
+                $pick = @(Show-DiskPicker $cands)
                 if (-not $pick) { return }
-                $pick | Add-ClusterSharedVolume @T | Out-Null
+                foreach ($c in $pick) { if ($c.Kind -eq 'Resource') { Add-ClusterSharedVolume -Name $c.Name @T | Out-Null } else { $c.Item | Add-ClusterSharedVolume @T | Out-Null } }
             } }
             @{ Text = 'Remove from CSV'; Sel = $true; Run = { param($n)
                 Confirm-Yes "Remove '$n' from Cluster Shared Volumes?"
@@ -1803,15 +1918,17 @@ $script:Views = [ordered]@{
         Split = $true
         Load = { Get-StoragePool -IsPrimordial $false @StorageSession | Select-Object @{ n = 'Name'; e = { $_.FriendlyName } }, HealthStatus, OperationalStatus,
             @{ n = 'Size(GB)'; e = { [math]::Round($_.Size / 1GB, 1) } }, @{ n = 'Allocated(GB)'; e = { [math]::Round($_.AllocatedSize / 1GB, 1) } },
+            @{ n = 'Freespace(GB)'; e = { [math]::Round(($_.Size - (@($_ | Get-VirtualDisk | ForEach-Object { $_.FootprintOnPool }) | Measure-Object -Sum).Sum) / 1GB, 1) } },
             FaultDomainAwarenessDefault, IsReadOnly }
         Actions = @(
-            @{ Text = 'Pool: New virtual disk...'; Scope = 'Pool'; Sel = $true; Run = { param($n)
+            @{ Text = 'Pool: New volume...'; Scope = 'Pool'; Sel = $true; Run = { param($n)
                 $p = Read-Input 'New virtual disk' @(
                     @{ Key = 'Name'; Label = 'Virtual disk name' }
-                    @{ Key = 'GB'; Label = 'Size (GB)'; Default = '100' }
-                    @{ Key = 'Res'; Label = 'Resiliency'; Options = @('Simple', 'Mirror', 'Parity') }
-                    @{ Key = 'Prov'; Label = 'Provisioning'; Options = @('Thin', 'Fixed') })
-                New-VirtualDisk -StoragePoolFriendlyName $n @StorageSession -FriendlyName $p.Name -Size ([uint64]$p.GB * 1GB) -ResiliencySettingName $p.Res -ProvisioningType $p.Prov | Out-Null
+                    @{ Key = 'Size'; Label = 'Size'; Default = '100'; Units = @('MB', 'GB', 'TB', 'PB', 'EB'); UnitKey = 'Unit'; UnitDefault = 'GB' }
+                    @{ Key = 'Res'; Label = 'Resiliency'; Options = @('Simple', 'Mirror', 'Parity'); Default = $(try { $r = [string](Get-StoragePool -FriendlyName $n @StorageSession -ErrorAction Stop).ResiliencySettingNameDefault } catch { $r = '' }; if ($r -in 'Simple', 'Mirror', 'Parity') { $r } else { 'Mirror' }) }
+                    @{ Key = 'Prov'; Label = 'Provisioning'; Options = @('Thin', 'Fixed') }
+                    @{ Key = 'FS'; Label = 'File system'; Options = @('ReFS', 'NTFS'); Default = 'ReFS' })
+                New-Volume -StoragePoolFriendlyName $n @StorageSession -FriendlyName $p.Name -FileSystem ('CSVFS_' + $p.FS) -Size ([uint64]([double]$p.Size * [math]::Pow(2, @{ MB = 20; GB = 30; TB = 40; PB = 50; EB = 60 }[$p.Unit]))) -ResiliencySettingName $p.Res -ProvisioningType $p.Prov | Out-Null
             } }
             @{ Text = 'Pool: Add physical disk...'; Scope = 'Pool'; Sel = $true; Run = { param($n)
                 $ids = @(Get-PhysicalDisk -CanPool $true @StorageSession | ForEach-Object { $_.DeviceId })
@@ -1837,8 +1954,12 @@ $script:Views = [ordered]@{
             } }
             @{ Text = 'VD: Properties'; Scope = 'VD'; Sel = $true; Run = { param($n) Show-Table "Virtual disk $n" (Get-Props (Get-VirtualDisk -FriendlyName $n @StorageSession)) } }
             @{ Text = 'VD: Remove...'; Scope = 'VD'; Sel = $true; Run = { param($n)
+                $users = @(Get-VdUsers $n)
+                if ($users) { Show-Msg ("Cannot remove virtual disk '$n' because it is used by:`n`n" + ($users -join "`n")) 'Warning'; throw 'CANCELLED' }
                 Confirm-Yes "Remove virtual disk '$n'? Data on it will be lost."
                 Remove-VirtualDisk -FriendlyName $n -Confirm:$false @StorageSession
+                foreach ($v in 'Cluster Shared Volumes', 'Resources') { $script:ViewLoaded.Remove($v); $script:LoadQueue.Enqueue($v) }
+                Pump-LoadQueue
             } }
             @{ Text = 'PD: Set usage...'; Scope = 'PD'; Sel = $true; Run = { param($n)
                 $p = Read-Input 'Disk usage' @(@{ Key = 'U'; Label = 'Usage'; Options = @('Auto-Select', 'Manual-Select', 'Hot Spare', 'Retired', 'Journal') })
@@ -1870,21 +1991,24 @@ $script:Views = [ordered]@{
             $nodes = @(Get-ClusterNode @T | Where-Object State -eq 'Up' | ForEach-Object { $_.Name })
             $so = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 600000
             $levelList = if ($fh.Level) { @($fh.Level) } else { @(1, 2, 3, 4) }; $fh.Remove('Level')
+            $filters = @($fh, @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-FailoverClustering' })
             $hours = if ($f) { [int]$f.Hours } else { 0 }
             if ($hours -gt 0) {
-                $newest = @(Invoke-Command -ComputerName $nodes -ThrottleLimit 16 -SessionOption $so -ArgumentList $fh -ErrorAction SilentlyContinue -ScriptBlock {
-                    param($h) Get-WinEvent -FilterHashtable $h -MaxEvents 1 -ErrorAction SilentlyContinue | ForEach-Object { $_.TimeCreated } })
+                $newest = @(Invoke-Command -ComputerName $nodes -ThrottleLimit 16 -SessionOption $so -ArgumentList (, $filters) -ErrorAction SilentlyContinue -ScriptBlock {
+                    param($hs) foreach ($h in $hs) { Get-WinEvent -FilterHashtable $h -MaxEvents 1 -ErrorAction SilentlyContinue | ForEach-Object { $_.TimeCreated } } })
                 $latest = ($newest | Measure-Object -Maximum).Maximum
-                if ($latest) { $fh.StartTime = $latest.AddHours(-$hours) }
+                if ($latest) { foreach ($x in $filters) { $x.StartTime = $latest.AddHours(-$hours) } }
             }
             if (-not $nodes) { Write-Error 'No Up nodes were found for the Events query.' }
-            $rows = @(Invoke-Command -ComputerName $nodes -ThrottleLimit 16 -SessionOption $so -ArgumentList $fh, $levelList -ErrorAction SilentlyContinue -ErrorVariable ie -ScriptBlock {
-                param($h, $levels)
+            $rows = @(Invoke-Command -ComputerName $nodes -ThrottleLimit 16 -SessionOption $so -ArgumentList $filters, $levelList -ErrorAction SilentlyContinue -ErrorVariable ie -ScriptBlock {
+                param($hs, $levels)
                 $targets = if ($levels) { $levels } else { @($null) }
-                foreach ($lv in $targets) {
-                    $q = $h.Clone()
-                    if ($null -ne $lv) { $q.Level = [int]$lv }
-                    Get-WinEvent -FilterHashtable $q -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ TimeCreated = $_.TimeCreated; Node = $env:COMPUTERNAME; Id = $_.Id; LevelDisplayName = $_.LevelDisplayName; Message = ($_.Message -split '\r?\n')[0]; Xml = $_.ToXml() } }
+                foreach ($h in $hs) {
+                    foreach ($lv in $targets) {
+                        $q = $h.Clone()
+                        if ($null -ne $lv) { $q.Level = [int]$lv }
+                        Get-WinEvent -FilterHashtable $q -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ TimeCreated = $_.TimeCreated; Node = $env:COMPUTERNAME; Id = $_.Id; LevelDisplayName = $_.LevelDisplayName; Message = ($_.Message -split '\r?\n')[0]; Xml = $_.ToXml() } }
+                    }
                 }
             })
             if (-not $rows -and $ie) { Write-Error ('Events query failed: ' + (($ie | ForEach-Object { $_.Exception.Message }) -join ' ')) }
@@ -1898,7 +2022,7 @@ $script:Views = [ordered]@{
                 $r = Show-EventFilter $script:EventFilter
                 if ($r) { $script:EventFilter = if ($r.Text -or @($r.Levels).Count -lt 3 -or $r.Hours -gt 0) { $r } else { $null }; Set-GridData $script:ViewGrids['Events'] @() }
             } }
-            @{ Text = 'Clear Filter'; Enabled = { [bool]$script:EventFilter }; Run = { param($n) $script:EventFilter = $null; Set-GridData $script:ViewGrids['Events'] @() } }
+            @{ Text = 'Clear Filter'; Run = { param($n) $script:EventFilter = [pscustomobject]@{ Levels = @('Information', 'Warning', 'Error'); Text = ''; Ids = $null; Hours = 1 }; Set-GridData $script:ViewGrids['Events'] @() } }
         )
     }
 }
