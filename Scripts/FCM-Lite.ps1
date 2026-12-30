@@ -14,7 +14,7 @@ function Invoke-FCM-Lite {
 [CmdletBinding()]
 param([string]$ClusterName)
 $ErrorActionPreference = 'Stop'
-$ver = '0.162'
+$ver = '0.204'
 $script:DebugMode = [bool]$PSBoundParameters['Debug']
 
 $script:FcmLogFn = @'
@@ -104,7 +104,13 @@ function Show-Msg($Text, $Icon = 'Information') {
 }
 
 function Confirm-Yes($Text) {
-    if ([Windows.Forms.MessageBox]::Show($script:Form, $Text, 'Confirm', 'YesNo', 'Warning') -ne 'Yes') { throw 'CANCELLED' }
+    if ([Windows.Forms.MessageBox]::Show($script:Form, $Text, 'Confirm', 'YesNo', 'Warning', 'Button2') -ne 'Yes') { throw 'CANCELLED' }
+}
+
+function Confirm-Destructive($Text) {
+    $jobs = @(Get-StorageJob @StorageSession -ErrorAction SilentlyContinue | Where-Object { "$($_.JobState)" -ne 'Completed' })
+    if ($jobs) { $Text = "WARNING: Storage Jobs exist. Continuing may corrupt data.`n`n$Text" }
+    Confirm-Yes $Text
 }
 
 function Parse-EventIds($Text) {
@@ -342,31 +348,54 @@ function New-Grid {
 function Load-PoolDetails {
     try {
         $pl = Get-SelName 'Pool'
-        if (-not $pl) { Set-GridData $script:SumGrid @(); Set-GridData $script:VDGrid @(); Set-GridData $script:PDGrid @(); return }
-        $pool = Get-StoragePool -FriendlyName $pl @StorageSession
-        $vds = @($pool | Get-VirtualDisk)
-        $pds = @($pool | Get-PhysicalDisk)
         $gb = { param($v) [math]::Round($v / 1GB, 1) }
-        Set-GridData $script:SumGrid @(
-            [pscustomobject]@{ Property = 'Name'; Value = $pool.FriendlyName }
-            [pscustomobject]@{ Property = 'Health'; Value = $pool.HealthStatus }
-            [pscustomobject]@{ Property = 'Operational status'; Value = $pool.OperationalStatus }
-            [pscustomobject]@{ Property = 'Total size (GB)'; Value = (& $gb $pool.Size) }
-            [pscustomobject]@{ Property = 'Allocated (GB)'; Value = (& $gb $pool.AllocatedSize) }
-            [pscustomobject]@{ Property = 'Free (GB)'; Value = (& $gb ($pool.Size - $pool.AllocatedSize)) }
-            [pscustomobject]@{ Property = 'Read-only'; Value = $pool.IsReadOnly }
-            [pscustomobject]@{ Property = 'Fault domain awareness'; Value = $pool.FaultDomainAwarenessDefault }
-            [pscustomobject]@{ Property = 'Virtual disks'; Value = $vds.Count }
-            [pscustomobject]@{ Property = 'Physical disks'; Value = $pds.Count }
-            [pscustomobject]@{ Property = 'Retired disks'; Value = @($pds | Where-Object { $_.Usage -eq 'Retired' }).Count }
-        )
-        Set-GridData $script:VDGrid ($vds | Select-Object @{ n = 'Name'; e = { $_.FriendlyName } }, OperationalStatus, HealthStatus,
-            @{ n = 'Size(GB)'; e = { & $gb $_.Size } }, @{ n = 'Footprint(GB)'; e = { & $gb $_.FootprintOnPool } },
-            ResiliencySettingName, NumberOfDataCopies, ProvisioningType)
         $nodeNames = @{}
-        foreach ($cn in @(Get-ClusterNode @T -ErrorAction SilentlyContinue)) { $nodeNames[[int]$cn.Id] = $cn.Name }
-        Set-GridData $script:PDGrid ($pds | Select-Object DeviceId, @{ n = 'ClusterNode'; e = { $dev = [string]$_.DeviceId; if ($dev.Length -gt 3) { $nodeNames[[int]$dev.Substring(0, $dev.Length - 3)] } } }, @{ n = 'Model'; e = { $_.FriendlyName } }, Usage, MediaType, BusType,
-            @{ n = 'Size(GB)'; e = { & $gb $_.Size } }, HealthStatus, OperationalStatus, SerialNumber)
+        $cns = @(Get-ClusterNode @T -ErrorAction SilentlyContinue)
+        foreach ($cn in $cns) { $nodeNames[[int]$cn.Id] = $cn.Name }
+        if ($null -eq $script:OsDisks) {
+            $script:OsDisks = @{}
+            foreach ($cn in @($cns | Where-Object { $_.State -eq 'Up' })) {
+                foreach ($num in @(Invoke-Command -ComputerName $cn.Name -ErrorAction SilentlyContinue -ScriptBlock { Get-Disk | Where-Object { $_.IsBoot -or $_.IsSystem } | ForEach-Object { $_.Number } })) { $script:OsDisks[("{0}{1:000}" -f $cn.Id, [int]$num)] = $true }
+            }
+        }
+        $osDisks = $script:OsDisks
+        $poolOf = @{}
+        $pools = @(Get-StoragePool -IsPrimordial $false @StorageSession)
+        foreach ($sp in $pools) { foreach ($d in @($sp | Get-PhysicalDisk)) { $poolOf[[string]$d.DeviceId] = $sp.FriendlyName } }
+        $pool = $pools | Where-Object { $_.FriendlyName -eq $pl } | Select-Object -First 1
+        if ($pool) {
+            $vdNames = @($pool | Get-VirtualDisk | ForEach-Object { $_.FriendlyName })
+            try { $vds = @(Invoke-Command -ComputerName $StorageSession.CimSession -ArgumentList (, $vdNames) -ErrorAction Stop -ScriptBlock { param($names) Get-VirtualDisk | Where-Object { $_.FriendlyName -in $names } }) }
+            catch { $vds = @($pool | Get-VirtualDisk | ForEach-Object { Get-VirtualDisk -FriendlyName $_.FriendlyName @StorageSession }) }
+            $pds = @($pool | Get-PhysicalDisk)
+            Set-GridData $script:SumGrid @(
+                [pscustomobject]@{ Property = 'Name'; Value = $pool.FriendlyName }
+                [pscustomobject]@{ Property = 'Health'; Value = $pool.HealthStatus }
+                [pscustomobject]@{ Property = 'Operational status'; Value = $(if ($j = @(Get-StorageJob -Name "$($pool.FriendlyName)-Optimize" @StorageSession -ErrorAction SilentlyContinue | Where-Object { $_.JobState -eq 'Running' })[0]) { 'Optimizing-{0}%' -f $j.PercentComplete } elseif ($script:NodeJobs.ContainsKey($pool.FriendlyName)) { 'Optimizing' } else { $pool.OperationalStatus }) }
+                [pscustomobject]@{ Property = 'Total size (GB)'; Value = (& $gb $pool.Size) }
+                [pscustomobject]@{ Property = 'Allocated (GB)'; Value = (& $gb $pool.AllocatedSize) }
+                [pscustomobject]@{ Property = 'Free (GB)'; Value = (& $gb ($pool.Size - $pool.AllocatedSize)) }
+                [pscustomobject]@{ Property = 'Read-only'; Value = $pool.IsReadOnly }
+                [pscustomobject]@{ Property = 'Fault domain awareness'; Value = $pool.FaultDomainAwarenessDefault }
+                [pscustomobject]@{ Property = 'Virtual disks'; Value = $vds.Count }
+                [pscustomobject]@{ Property = 'Physical disks'; Value = $pds.Count }
+                [pscustomobject]@{ Property = 'Retired disks'; Value = @($pds | Where-Object { $_.Usage -eq 'Retired' }).Count }
+            )
+            $tierOf = @{}
+            foreach ($v in @($vds | Where-Object { -not $_.ResiliencySettingName -or -not $_.FaultDomainRedundancy -or -not $_.NumberOfDataCopies -or -not $_.ProvisioningType })) { $tierOf[$v.FriendlyName] = @(Get-VirtualDisk -FriendlyName $v.FriendlyName @StorageSession | Get-StorageTier -ErrorAction SilentlyContinue)[0] }
+            Set-GridData $script:VDGrid ($vds | Select-Object @{ n = 'Name'; e = { $_.FriendlyName } }, OperationalStatus, HealthStatus,
+                @{ n = 'Size(GB)'; e = { & $gb $_.Size } }, @{ n = 'Footprint(GB)'; e = { & $gb $_.FootprintOnPool } },
+                @{ n = 'ResiliencySettingName'; e = { if ($_.ResiliencySettingName) { $_.ResiliencySettingName } else { $tierOf[$_.FriendlyName].ResiliencySettingName } } },
+                @{ n = 'FaultDomainRedundancy'; e = { if ($_.FaultDomainRedundancy) { $_.FaultDomainRedundancy } elseif ($tierOf[$_.FriendlyName].PhysicalDiskRedundancy) { $tierOf[$_.FriendlyName].PhysicalDiskRedundancy } elseif ($_.ResiliencySettingName -eq 'Mirror' -and $_.NumberOfDataCopies) { [int]$_.NumberOfDataCopies - 1 } } },
+                @{ n = 'NumberOfDataCopies'; e = { if ($_.NumberOfDataCopies) { $_.NumberOfDataCopies } else { $tierOf[$_.FriendlyName].NumberOfDataCopies } } },
+                @{ n = 'ProvisioningType'; e = { if ($_.ProvisioningType) { $_.ProvisioningType } else { $tierOf[$_.FriendlyName].ProvisioningType } } })
+        }
+        else { Set-GridData $script:SumGrid @(); Set-GridData $script:VDGrid @() }
+        $allPds = @(Get-PhysicalDisk @StorageSession | Where-Object { [string]$_.DeviceId -ne '0' -and -not $osDisks[[string]$_.DeviceId] })
+        Set-GridData $script:PDGrid ($allPds | Select-Object DeviceId, @{ n = 'Pool'; e = { if ($poolOf[[string]$_.DeviceId]) { $poolOf[[string]$_.DeviceId] } else { 'None' } } },
+            @{ n = 'ClusterNode'; e = { $dev = [string]$_.DeviceId; if ($dev.Length -gt 3) { $nodeNames[[int]$dev.Substring(0, $dev.Length - 3)] } } }, @{ n = 'Model'; e = { $_.FriendlyName } }, Usage, MediaType, CanPool, BusType,
+            @{ n = 'Size(GB)'; e = { & $gb $_.Size } }, HealthStatus, OperationalStatus, SerialNumber,
+            @{ n = 'AllocatedSize(GB)'; e = { & $gb $_.AllocatedSize } }, FirmwareVersion)
     } catch { Write-Log "Pool details failed: $($_.Exception.Message)" }
 }
 
@@ -433,6 +462,38 @@ function Start-Drain($Node) {
 function Start-Resume($Node, $Failback) {
     Start-NodeJob $Node 'Resume' 'Resuming' $Failback
     Write-Log "Resume... : starting resume of $Node (failback: $Failback)"
+}
+
+function Update-OptimizeStatus {
+    $pools = @($script:NodeJobs.Keys | Where-Object { $script:NodeJobs[$_].Kind -eq 'Optimize' })
+    if (-not $pools -or $script:CurView -ne 'Storage Pools') { $script:OptimizeTimer.Stop(); return }
+    if ($script:OptStatusJob -and $script:OptStatusJob.State -in 'Running', 'NotStarted') { return }
+    $harvest = [bool]$script:OptStatusJob
+    $jobs = @()
+    if ($harvest) { $jobs = @(Receive-Job $script:OptStatusJob -ErrorAction SilentlyContinue); Remove-Job $script:OptStatusJob -Force }
+    $script:OptStatusJob = Start-Job -ArgumentList $StorageSession -ScriptBlock { param($ss) @(Get-StorageJob @ss -ErrorAction SilentlyContinue | Where-Object { $_.JobState -eq 'Running' } | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; Pct = $_.PercentComplete } }) }
+    if (-not $harvest) { return }
+    $status = @{}
+    foreach ($pn in $pools) { $sj = $jobs | Where-Object { $_.Name -eq "$pn-Optimize" } | Select-Object -First 1; $status[$pn] = if ($sj) { 'Optimizing-{0}%' -f $sj.Pct } else { 'Optimizing' } }
+    $script:SuppressPoolSelect = $true
+    try { foreach ($row in @($script:PoolGrid.Rows)) { $pn = [string]$row.Cells['Name'].Value; if ($pn -and $status.ContainsKey($pn) -and [string]$row.Cells['OperationalStatus'].Value -ne $status[$pn]) { $row.Cells['OperationalStatus'].Value = $status[$pn] } } }
+    finally { $script:SuppressPoolSelect = $false }
+    $pl = Get-SelName 'Pool'
+    if ($pl -and $status.ContainsKey($pl)) { foreach ($row in @($script:SumGrid.Rows)) { if ([string]$row.Cells['Property'].Value -eq 'Operational status') { $row.Cells['Value'].Value = $status[$pl] } } }
+}
+
+function Start-PoolOptimize($Pool) {
+    $job = Start-Job -ArgumentList $Pool, $StorageSession -ScriptBlock {
+        param($p, $ss)
+        Optimize-StoragePool -FriendlyName $p @ss | Out-Null
+        'Optimization finished.'
+    }
+    $script:NodeJobs[$Pool] = @{ Kind = 'Optimize'; State = 'Optimizing'; Job = $job }
+    $script:ActionAsync = $true
+    Write-Log "Pool: Optimize : started on $Pool"
+    $script:JobTimer.Start()
+    $script:OptimizeTimer.Start()
+    Load-View
 }
 
 function Update-NodeJobs {
@@ -739,6 +800,7 @@ function Pump-LoadQueue {
 
 function Load-View([switch]$Auto) {
     if (-not $script:CurView) { return }
+    if ($script:CurView -eq 'Storage Pools') { $c = (Get-PSCallStack)[1]; Write-Log "DEBUG Load-View called from $($c.Command) line $($c.ScriptLineNumber)" }
     $v = $script:Views[$script:CurView]
     foreach ($k in $script:ViewGrids.Keys) { $script:ViewGrids[$k].Visible = ($k -eq $script:CurView) -and -not $v.Split }
     $script:NetDetailTree.Visible = ($script:CurView -eq 'Networks')
@@ -752,9 +814,15 @@ function Load-View([switch]$Auto) {
 
 function Get-NetIntentIssues {
     $good = 'Success', 'Completed'
+    $gname = [string](Get-NetIntent -GlobalOverrides -ErrorAction SilentlyContinue).IntentName
     foreach ($s in @(Get-NetIntentStatus -ClusterName $T.Cluster -ErrorAction SilentlyContinue)) {
-        if (($s.ProvisioningStatus -notin $good -or $s.ConfigurationStatus -notin $good) -and $s.IntentName) {
-            [pscustomobject]@{ Node = [string]$s.Host; Name = [string]$s.IntentName; Provisioning = [string]$s.ProvisioningStatus; Configuration = [string]$s.ConfigurationStatus }
+        if ($s.Host -and ($s.ProvisioningStatus -notin $good -or $s.ConfigurationStatus -notin $good) -and $s.IntentName -and $s.IntentName -ne $gname) {
+            [pscustomobject]@{ Node = [string]$s.Host; Name = [string]$s.IntentName; Provisioning = [string]$s.ProvisioningStatus; Configuration = [string]$s.ConfigurationStatus; IsGlobal = $false }
+        }
+    }
+    foreach ($s in @(Get-NetIntentStatus -GlobalOverrides -ErrorAction SilentlyContinue)) {
+        if ($s.Host -and ($s.ProvisioningStatus -notin $good -or $s.ConfigurationStatus -notin $good)) {
+            [pscustomobject]@{ Node = [string]$s.Host; Name = 'Global'; Provisioning = [string]$s.ProvisioningStatus; Configuration = [string]$s.ConfigurationStatus; IsGlobal = $true }
         }
     }
 }
@@ -881,7 +949,7 @@ function Set-View($Name) {
     Build-Buttons $Name
     Load-View -Auto
     if ($Name -eq 'Networks') { $script:NetDetailKey = $null; Update-NetDetail }
-    if ($script:Views[$Name].Split) { Load-PoolDetails }
+
 }
 
 $script:ValidationTests = @('Cluster Configuration', 'Inventory', 'Network', 'Storage', 'Storage Spaces Direct', 'System Configuration')
@@ -1309,6 +1377,10 @@ function Show-LiveMigration {
 function Invoke-QuorumChange($To, $Cmd, $Arg) {
     $q = Get-ClusterQuorum @T
     $from = "$($q.QuorumType) (witness: $(if ($q.QuorumResource) { $q.QuorumResource.Name } else { 'none' }))"
+    if ($q.QuorumResource -and $q.QuorumResource.ResourceType -in 'File Share Witness', 'Cloud Witness') {
+        $props = @(Get-ClusterParameter -InputObject $q.QuorumResource | Where-Object { $_.Name -in 'SharePath', 'AccountName', 'EndpointInfo' } | ForEach-Object { "$($_.Name)=$($_.Value)" })
+        Write-Log "Current quorum witness $($q.QuorumResource.ResourceType) '$($q.QuorumResource.Name)': $($props -join '; ')"
+    }
     $f = [Windows.Forms.Form]@{ Text = 'Change quorum'; FormBorderStyle = 'FixedDialog'; StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false; ShowInTaskbar = $false; ClientSize = [Drawing.Size]::new(420, 200) }
     $text = [Windows.Forms.Label]@{ Text = "Change quorum from:`n  $from`n`nto:`n  $To"; Location = [Drawing.Point]::new(12, 12); Size = [Drawing.Size]::new(396, 110) }
     $status = [Windows.Forms.Label]@{ Text = 'Continue?'; Location = [Drawing.Point]::new(12, 130); Size = [Drawing.Size]::new(396, 20) }
@@ -1409,11 +1481,41 @@ function Get-NetIntentsForNetwork($NetName) {
 
 $script:AdvFields = @('EncapOverhead', 'EncapsulatedPacketTaskOffload', 'EncapsulatedPacketTaskOffloadNvgre', 'EncapsulatedPacketTaskOffloadVxlan', 'FlowControl', 'InterruptModeration', 'IPChecksumOffloadIPv4', 'JumboPacket', 'LsoV2IPv4', 'LsoV2IPv6', 'NetworkDirect', 'NetworkDirectTechnology', 'NumaNodeId', 'PacketDirect', 'PriorityVLANTag', 'PtpHardwareTimestamp', 'QOS', 'QosOffload', 'ReceiveBuffers', 'RscIPv4', 'RscIPv6', 'RssOnHostVPorts', 'Sriov', 'TCPUDPChecksumOffloadIPv4', 'TCPUDPChecksumOffloadIPv6', 'UDPChecksumOffloadIPv4', 'UDPChecksumOffloadIPv6', 'TransmitBuffers', 'UsoIPv4', 'UsoIPv6', 'VMQ', 'VxlanUDPPortNumber', 'VlanID')
 
+$script:NdtOptions = [ordered]@{ iWARP = 1; InfiniBand = 2; RoCE = 3; RoCEV2 = 4 }
+
+function Show-NdtPicker {
+    $f = [Windows.Forms.Form]@{ Text = 'NetworkDirectTechnology'; FormBorderStyle = 'FixedDialog'; StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false; ShowInTaskbar = $false; ClientSize = [Drawing.Size]::new(260, 170) }
+    $list = [Windows.Forms.ListBox]@{ Location = [Drawing.Point]::new(12, 12); Size = [Drawing.Size]::new(236, 110) }
+    foreach ($k in $script:NdtOptions.Keys) { [void]$list.Items.Add($k) }
+    $ok = [Windows.Forms.Button]@{ Text = 'OK'; DialogResult = 'OK'; Location = [Drawing.Point]::new(90, 130) }
+    $cancel = [Windows.Forms.Button]@{ Text = 'Cancel'; DialogResult = 'Cancel'; Location = [Drawing.Point]::new(175, 130) }
+    $f.Controls.AddRange([Windows.Forms.Control[]]@($list, $ok, $cancel))
+    $f.AcceptButton = $ok; $f.CancelButton = $cancel
+    $res = if ($f.ShowDialog($script:Form) -eq 'OK' -and $list.SelectedItem) { [string]$list.SelectedItem } else { $null }
+    $f.Dispose()
+    $res
+}
+
 function Show-AdvEditor($IntentName, $Cur) {
     $f = [Windows.Forms.Form]@{ Text = "Advanced properties: $IntentName"; FormBorderStyle = 'FixedDialog'; StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false; ShowInTaskbar = $false; ClientSize = [Drawing.Size]::new(600, 460) }
     $g = [Windows.Forms.DataGridView]@{ Location = [Drawing.Point]::new(12, 12); Size = [Drawing.Size]::new(576, 386); AllowUserToAddRows = $false; RowHeadersVisible = $false; AutoSizeColumnsMode = 'Fill' }
     foreach ($col in @(@('Property', $true), @('Current', $true), @('New', $false))) { [void]$g.Columns.Add([Windows.Forms.DataGridViewTextBoxColumn]@{ Name = $col[0]; HeaderText = $col[0]; ReadOnly = $col[1] }) }
-    foreach ($fld in $script:AdvFields) { [void]$g.Rows.Add($fld, [string]$(if ($Cur) { $Cur.$fld }), '') }
+    $node = [string](Get-ClusterNode @T | Where-Object State -eq 'Up' | Select-Object -First 1).Name
+    $defaults = @{}
+    try { foreach ($x in @(Invoke-Command -ComputerName $node -ErrorAction Stop -ScriptBlock { Get-NetAdapter | Get-NetAdapterAdvancedProperty | Select-Object RegistryKeyword, DefaultRegistryValue })) { $k = ([string]$x.RegistryKeyword).TrimStart('*'); if (-not $defaults.ContainsKey($k)) { $defaults[$k] = [string](@($x.DefaultRegistryValue)[0]) } } }
+    catch { Write-Log "Adapter defaults unavailable on $node : $($_.Exception.Message)" }
+    foreach ($fld in $script:AdvFields) {
+        $raw = [string]$(if ($Cur) { $Cur.$fld })
+        $def = [string]$defaults[$fld]
+        if ($fld -eq 'NetworkDirectTechnology') {
+            $ndtName = { param($v) $k = @($script:NdtOptions.Keys | Where-Object { [string]$script:NdtOptions[$_] -eq [string]$v }); if ($k) { $k[0] } else { [string]$v } }
+            $raw = & $ndtName $raw; $def = & $ndtName $def
+        }
+        $disp = if ($raw -eq '' -and $def) { "$def (Default)" } else { $raw }
+        [void]$g.Rows.Add($fld, $disp, '')
+    }
+    foreach ($r in @($g.Rows | Where-Object { $_.Cells['Property'].Value -eq 'NetworkDirectTechnology' })) { $r.Cells['New'].ReadOnly = $true }
+    $g.Add_CellClick({ param($s, $e) if ($e.RowIndex -ge 0 -and $e.ColumnIndex -eq $g.Columns['New'].Index -and $g.Rows[$e.RowIndex].Cells['Property'].Value -eq 'NetworkDirectTechnology') { $pick = Show-NdtPicker; if ($pick) { $g.Rows[$e.RowIndex].Cells['New'].Value = $pick } } })
     $status = [Windows.Forms.Label]@{ Location = [Drawing.Point]::new(12, 418); Size = [Drawing.Size]::new(320, 20) }
     $apply = [Windows.Forms.Button]@{ Text = 'Apply'; Location = [Drawing.Point]::new(330, 414); Width = 75 }
     $close = [Windows.Forms.Button]@{ Text = 'Close'; DialogResult = 'Cancel'; Location = [Drawing.Point]::new(499, 414); Width = 75 }
@@ -1427,14 +1529,17 @@ function Show-AdvEditor($IntentName, $Cur) {
         for ($k = 0; $k -lt $script:AdvFields.Count; $k++) {
             $prop = $script:AdvFields[$k]
             $new = ([string]$g.Rows[$k].Cells['New'].Value).Trim()
-            if (-not $new -or $new -eq ([string]$g.Rows[$k].Cells['Current'].Value).Trim()) { continue }
+            if ($prop -eq 'NetworkDirectTechnology' -and $script:NdtOptions.Contains($new)) { $new = [string]$script:NdtOptions[$new] }
+            $curRaw = & $script:RawOf $g.Rows[$k].Cells['Current'].Value
+            if ($prop -eq 'NetworkDirectTechnology' -and $script:NdtOptions.Contains($curRaw)) { $curRaw = [string]$script:NdtOptions[$curRaw] }
+            if (-not $new -or $new -eq $curRaw) { continue }
             $n = 0
             if (-not [int]::TryParse($new, [ref]$n)) { [void][Windows.Forms.MessageBox]::Show($f, "$prop must be a whole number.", 'FCM-Lite', 'OK', 'Warning'); return }
             $changed[$prop] = $n
         }
         if ($changed.Count -eq 0) { $status.Text = 'No changes.'; return }
         $lines = @($changed.GetEnumerator() | ForEach-Object { "  $($_.Key): $(if ($Cur) { [string]$Cur.($_.Key) }) -> $($_.Value)" })
-        if ([Windows.Forms.MessageBox]::Show($f, ("Apply these advanced property changes to intent '$IntentName'?`n`n" + ($lines -join "`n")), 'Confirm', 'YesNo', 'Warning') -ne 'Yes') { return }
+        if ([Windows.Forms.MessageBox]::Show($f, ("Apply these advanced property changes to intent '$IntentName'?`n`n" + ($lines -join "`n")), 'Confirm', 'YesNo', 'Warning', 'Button2') -ne 'Yes') { return }
         $script:AdvHash = @{}
         foreach ($kv in $changed.GetEnumerator()) { $script:AdvHash[$kv.Key] = $kv.Value }
         $g.Enabled = $false; $apply.Enabled = $false; $close.Enabled = $false
@@ -1469,7 +1574,81 @@ function Show-AdvEditor($IntentName, $Cur) {
     $timer.Dispose(); $f.Dispose()
 }
 
+$script:GlobalProxyFields = @('ProxyServer', 'ProxyBypass', 'AutoConfigUrl', 'AutoDetect')
+$script:GlobalDefaults = @{ EnableNetworkNaming = 'False'; EnableLiveMigrationNetworkSelection = 'True'; EnableVirtualMachineMigrationPerformanceSelection = 'False'; MaximumVirtualMachineMigrations = '0'; MaximumSMBMigrationBandwidthInGbps = '0'; AutoDetect = 'False' }
+$script:RawOf = { param($t) ([string]$t -replace ' \(Default\)$', '').Trim() }
+$script:GlobalClusterFields = @('EnableNetworkNaming', 'EnableLiveMigrationNetworkSelection', 'EnableVirtualMachineMigrationPerformanceSelection', 'VirtualMachineMigrationPerformanceOption', 'MaximumVirtualMachineMigrations', 'MaximumSMBMigrationBandwidthInGbps')
+
+function Show-GlobalAdvProperties {
+    $g = Get-NetIntent -GlobalOverrides -ErrorAction Stop
+    $f = [Windows.Forms.Form]@{ Text = 'Global overrides (Network ATC)'; FormBorderStyle = 'FixedDialog'; StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false; ShowInTaskbar = $false; ClientSize = [Drawing.Size]::new(640, 500) }
+    $mkGrid = { param($fields, $cur, $y)
+        $grid = [Windows.Forms.DataGridView]@{ Location = [Drawing.Point]::new(12, $y); Size = [Drawing.Size]::new(616, 200); AllowUserToAddRows = $false; RowHeadersVisible = $false; AutoSizeColumnsMode = 'Fill' }
+        foreach ($col in @(@('Property', $true), @('Current', $true), @('New', $false))) { [void]$grid.Columns.Add([Windows.Forms.DataGridViewTextBoxColumn]@{ Name = $col[0]; HeaderText = $col[0]; ReadOnly = $col[1] }) }
+        foreach ($fld in $fields) {
+            $raw = [string]$(if ($cur) { $cur.$fld })
+            $def = $script:GlobalDefaults[$fld]
+            $disp = if ($null -ne $def -and ($raw -eq '' -or $raw -eq $def)) { "$def (Default)" } else { $raw }
+            [void]$grid.Rows.Add($fld, $disp, '')
+        }
+        $grid
+    }
+    $pg = & $mkGrid $script:GlobalProxyFields $g.ProxyOverride 30
+    $cg = & $mkGrid $script:GlobalClusterFields $g.ClusterOverride 260
+    $lp = [Windows.Forms.Label]@{ Text = 'Proxy'; Location = [Drawing.Point]::new(12, 10); AutoSize = $true }
+    $lc = [Windows.Forms.Label]@{ Text = 'Cluster overrides'; Location = [Drawing.Point]::new(12, 240); AutoSize = $true }
+    $status = [Windows.Forms.Label]@{ Location = [Drawing.Point]::new(12, 470); Size = [Drawing.Size]::new(470, 20) }
+    $apply = [Windows.Forms.Button]@{ Text = 'Apply'; Location = [Drawing.Point]::new(490, 466); Width = 65 }
+    $close = [Windows.Forms.Button]@{ Text = 'Close'; DialogResult = 'Cancel'; Location = [Drawing.Point]::new(563, 466); Width = 65 }
+    $f.Controls.AddRange([Windows.Forms.Control[]]@($lp, $pg, $lc, $cg, $status, $apply, $close))
+    $f.CancelButton = $close
+    $conv = { param($prop, $v) if ($prop -like 'Enable*' -or $prop -eq 'AutoDetect') { [bool]::Parse($v) } elseif ($prop -like 'Maximum*') { [int]$v } else { $v } }
+    $timer = [Windows.Forms.Timer]@{ Interval = 3000 }
+    $script:GlobalJob = $null
+    $apply.Add_Click({
+        $pg.EndEdit(); $cg.EndEdit()
+        $px = @{}; $cl = @{}; $lines = @()
+        try {
+            foreach ($row in $pg.Rows) { $prop = [string]$row.Cells['Property'].Value; $new = ([string]$row.Cells['New'].Value).Trim(); if ($new -and $new -ne (& $script:RawOf $row.Cells['Current'].Value)) { $px[$prop] = & $conv $prop $new; $lines += "  Proxy $prop -> $new" } }
+            foreach ($row in $cg.Rows) { $prop = [string]$row.Cells['Property'].Value; $new = ([string]$row.Cells['New'].Value).Trim(); if ($new -and $new -ne (& $script:RawOf $row.Cells['Current'].Value)) { $cl[$prop] = & $conv $prop $new; $lines += "  Cluster $prop -> $new" } }
+        }
+        catch { $status.Text = "Invalid value: $($_.Exception.Message)"; return }
+        if (-not $lines) { $status.Text = 'No changes.'; return }
+        if ([Windows.Forms.MessageBox]::Show($f, ("Apply these global override changes?`n`n" + ($lines -join "`n")), 'Confirm', 'YesNo', 'Warning', 'Button2') -ne 'Yes') { return }
+        $pg.Enabled = $false; $cg.Enabled = $false; $apply.Enabled = $false; $close.Enabled = $false
+        $status.Text = 'Applying global overrides...'
+        $script:GlobalJob = Start-Job -ArgumentList $T.Cluster, $script:FcmPrelude, $px, $cl -ScriptBlock {
+            param($c, $fcm, $px, $cl)
+            $ErrorActionPreference = 'Stop'
+            Import-Module FailoverClusters
+            Import-Module NetworkATC
+            . ([scriptblock]::Create($fcm))
+            $p = @{ ClusterName = $c; Wait = $true }
+            if ($px.Count) { $p.GlobalProxyOverrides = New-NetIntentGlobalProxyOverrides @px }
+            if ($cl.Count) { $p.GlobalClusterOverrides = New-NetIntentGlobalClusterOverrides @cl }
+            Set-NetIntent @p
+        }
+        $timer.Start()
+    })
+    $timer.Add_Tick({
+        if ($script:GlobalJob.State -in 'Running', 'NotStarted') { return }
+        $timer.Stop()
+        $j = $script:GlobalJob; $script:GlobalJob = $null
+        $out = @(Receive-Job $j -ErrorVariable jerr -ErrorAction SilentlyContinue)
+        $err = @($jerr | ForEach-Object { $_.Exception.Message }) -join ' '
+        $ok = $j.State -eq 'Completed' -and -not $jerr
+        Remove-Job $j
+        foreach ($line in @($out | Where-Object { $_ })) { Write-Log "Global overrides : $line" }
+        if ($ok) { $status.Text = 'Applied.'; Write-Log 'Global overrides : applied' } else { $status.Text = "Failed: $err"; Write-Log "Global overrides : FAILED: $err" }
+        $pg.Enabled = $true; $cg.Enabled = $true; $close.Enabled = $true; $apply.Enabled = -not $ok
+    })
+    $f.Add_FormClosing({ param($s, $e) if ($script:GlobalJob -and $script:GlobalJob.State -in 'Running', 'NotStarted') { $e.Cancel = $true } })
+    [void]$f.ShowDialog($script:Form)
+    $timer.Dispose(); $f.Dispose()
+}
+
 function Show-NetAdvProperties($NetName) {
+    if ($NetName -eq 'Global') { Show-GlobalAdvProperties; return }
     foreach ($i in @(Get-NetIntentsForNetwork $NetName)) { Show-AdvEditor $i.IntentName $i.AdapterAdvancedParametersOverride }
 }
 
@@ -1559,7 +1738,7 @@ $script:GlobalActions = @(
         $T.Cluster = $name
         $StorageSession.CimSession = (Get-ClusterNode -Cluster $T.Cluster | Where-Object State -eq 'Up' | Select-Object -First 1).Name
         $script:HyperVCluster = [bool](Get-ClusterResourceType -Name 'Virtual Machine' -Cluster $T.Cluster -ErrorAction SilentlyContinue)
-        $script:ViewLoaded.Clear(); $script:NodeLoad = @(); $script:NodeLoadDirty = $true
+        $script:ViewLoaded.Clear(); $script:NodeLoad = @(); $script:NodeLoadDirty = $true; $script:OsDisks = $null
         $script:Form.Text = "FCM-Lite v$ver - $($T.Cluster)"
         Write-Log "Connected to $($T.Cluster)"
     } }
@@ -1629,7 +1808,13 @@ $script:Views = [ordered]@{
                 Restart-Computer -ComputerName $name -Force
             } }
             @{ Text = 'Evict node'; Sel = $true; Run = { param($n)
-                Confirm-Yes "Evict $n from the cluster? This cannot be undone without re-adding the node."
+                $state = [string](Get-ClusterNode -Name $n @T).State
+                $owned = @(Get-ClusterGroup @T | Where-Object { $_.OwnerNode.Name -eq $n })
+                if ($state -ne 'Paused' -or $owned) {
+                    Show-Msg "Node $n must be paused and drained before eviction.`n`nState: $state`nRoles still owned by this node: $($owned.Count)" 'Warning'
+                    throw 'CANCELLED'
+                }
+                Confirm-Destructive "Evict $n from the cluster? This cannot be undone without re-adding the node."
                 Remove-ClusterNode -Name $n -Force @T | Out-Null
             } }
             @{ Text = 'Add node...'; Run = { param($n)
@@ -1812,6 +1997,8 @@ $script:Views = [ordered]@{
             $nets = @($all | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Address = $_.Address; AddressMask = $_.AddressMask; Role = $_.Role; Metric = $_.Metric; State = $_.State; 'LM Order' = $lm[[string]$_.Id] } })
             if (-not (Get-Command Get-NetIntent -ErrorAction SilentlyContinue)) { return $nets }
             $intents = @(Get-NetIntent -ClusterName $T.Cluster -ErrorAction SilentlyContinue)
+            $gst = @(Get-NetIntentStatus -GlobalOverrides -ErrorAction SilentlyContinue)
+            $nets = @($nets) + [pscustomobject]@{ Name = 'Global'; Address = ''; AddressMask = ''; Role = ''; Metric = ''; State = ''; 'LM Order' = ''; IsGlobal = $true }
             if (-not $intents) { $nets; return }
             $statuses = @(Get-NetIntentStatus -ClusterName $T.Cluster -ErrorAction SilentlyContinue)
             $toInt = { param($a) [BitConverter]::ToUInt32(([Net.IPAddress]::Parse([string]$a)).GetAddressBytes()[3..0], 0) }
@@ -1832,18 +2019,20 @@ $script:Views = [ordered]@{
                 $mine = @($intents | Where-Object { $names -contains $_.IntentName })
                 $types = @($mine | ForEach-Object { $i = $_; if ($i.IsManagementIntentSet) { 'Management' }; if ($i.IsComputeIntentSet) { 'Compute' }; if ($i.IsStorageIntentSet) { 'Storage' } } | Select-Object -Unique)
                 $cfg = @($statuses | Where-Object { $names -contains $_.IntentName } | ForEach-Object { if ($_.ConfigurationStatus -eq 'Success') { 'Success' } else { "$($_.Host): $($_.ConfigurationStatus)" } } | Select-Object -Unique)
-                [pscustomobject]@{ Name = $n.Name; Address = $n.Address; AddressMask = $n.AddressMask; Role = $n.Role; Metric = $n.Metric; State = $n.State; 'LM Order' = $n.'LM Order'; Intents = ($types -join ', '); ConfigurationStatus = ($cfg -join '; ') }
+                [pscustomobject]@{ Name = $n.Name; Address = $n.Address; AddressMask = $n.AddressMask; Role = $n.Role; Metric = $n.Metric; State = $n.State; 'LM Order' = $n.'LM Order'; Intents = $(if ($n.IsGlobal) { 'Global' } else { ($types -join ', ') }); ConfigurationStatus = $(if ($n.IsGlobal) { (@($gst | Where-Object { $_.Host -or $_.ConfigurationStatus } | ForEach-Object { if ($_.ConfigurationStatus -eq 'Success') { 'Success' } else { "$($_.Host): $($_.ConfigurationStatus)" } }) | Select-Object -Unique) -join '; ' } else { ($cfg -join '; ') }) }
             }
         }
         Actions = @(
             @{ Text = 'Live migration order...'; Requires = 'HyperV'; Run = { param($n) Show-LiveMigration } }
             @{ Text = 'Set Adv. Properties'; Requires = 'NetworkAtc'; Sel = $true; Run = { param($n) Show-NetAdvProperties $n } }
-            @{ Text = 'Retry NetIntent'; Requires = 'NetworkAtc'; Enabled = { $script:NetIntentBad -gt 0 }; Run = { param($n)
-                $issues = @(Get-NetIntentIssues)
-                if (-not $issues) { Write-Log 'No NetIntent needs a retry.'; return }
+            @{ Text = 'Retry NetIntent'; Requires = 'NetworkAtc'; Sel = $true; Enabled = { $g = $script:ViewGrids['Networks']; $r = $g.CurrentRow; if (-not $r -or -not $g.Columns['ConfigurationStatus']) { return $false }; $cfg = [string]$r.Cells['ConfigurationStatus'].Value; [bool]$cfg -and $cfg -ne 'Success' }; Run = { param($n)
+                $sel = if ($n -eq 'Global') { @('Global') } else { @(Get-NetIntentsForNetwork $n | ForEach-Object { $_.IntentName }) }
+                $issues = @(Get-NetIntentIssues | Where-Object { $_.Name -in $sel })
+                if (-not $issues) { Write-Log "No NetIntent problems for $n."; return }
                 foreach ($i in $issues) {
                     Write-Log "NetIntent $($i.Name) on $($i.Node): ProvisioningStatus=$($i.Provisioning), ConfigurationState=$($i.Configuration). Retrying."
-                    Set-NetIntentRetryState -Name $i.Name -ComputerName $i.Node -Wait | Out-Null
+                    if ($i.IsGlobal) { Set-NetIntentRetryState -GlobalOverrides -ClusterName $T.Cluster -NodeName $i.Node -Wait | Out-Null }
+                    else { Set-NetIntentRetryState -Name $i.Name -NodeName $i.Node -ClusterName $T.Cluster -Wait | Out-Null }
                 }
             } }
             @{ Text = 'Set cluster use...'; Sel = $true; Run = { param($n)
@@ -1896,7 +2085,7 @@ $script:Views = [ordered]@{
     'Quorum' = @{
         Load = { Get-ClusterQuorum @T | Select-Object @{ n = 'Cluster'; e = { $T.Cluster } }, QuorumType, @{ n = 'Witness'; e = { $_.QuorumResource.Name } } }
         Actions = @(
-            @{ Text = 'Node majority'; Enabled = { $g = $script:ViewGrids['Quorum']; -not ($g.Rows.Count -and [string]$g.Rows[0].Cells['QuorumType'].Value -eq 'Majority') }; Run = { param($n)
+            @{ Text = 'Node majority'; Enabled = { $g = $script:ViewGrids['Quorum']; -not ($g.Rows.Count -and [string]$g.Rows[0].Cells['QuorumType'].Value -eq 'Majority' -and -not [string]$g.Rows[0].Cells['Witness'].Value) }; Run = { param($n)
                 Invoke-QuorumChange 'NodeMajority (witness: none)' { Set-ClusterQuorum -NodeMajority @T | Out-Null }
             } }
             @{ Text = 'Node and disk witness...'; Run = { param($n)
@@ -1916,9 +2105,9 @@ $script:Views = [ordered]@{
 
     'Storage Pools' = @{
         Split = $true
-        Load = { Get-StoragePool -IsPrimordial $false @StorageSession | Select-Object @{ n = 'Name'; e = { $_.FriendlyName } }, HealthStatus, OperationalStatus,
+        Load = { $jobs = @(Get-StorageJob @StorageSession -ErrorAction SilentlyContinue | Where-Object { $_.JobState -eq 'Running' }); Get-StoragePool -IsPrimordial $false @StorageSession | Select-Object @{ n = 'Name'; e = { $_.FriendlyName } }, HealthStatus, @{ n = 'OperationalStatus'; e = { $pn = $_.FriendlyName; $sj = $jobs | Where-Object { $_.Name -eq "$pn-Optimize" } | Select-Object -First 1; if ($sj) { 'Optimizing-{0}%' -f $sj.PercentComplete } elseif ($script:NodeJobs.ContainsKey($pn)) { 'Optimizing' } else { [string]$_.OperationalStatus } } },
             @{ n = 'Size(GB)'; e = { [math]::Round($_.Size / 1GB, 1) } }, @{ n = 'Allocated(GB)'; e = { [math]::Round($_.AllocatedSize / 1GB, 1) } },
-            @{ n = 'Freespace(GB)'; e = { [math]::Round(($_.Size - (@($_ | Get-VirtualDisk | ForEach-Object { $_.FootprintOnPool }) | Measure-Object -Sum).Sum) / 1GB, 1) } },
+            @{ n = 'Free (GB)'; e = { [math]::Round(($_.Size - $_.AllocatedSize) / 1GB, 1) } },
             FaultDomainAwarenessDefault, IsReadOnly }
         Actions = @(
             @{ Text = 'Pool: New volume...'; Scope = 'Pool'; Sel = $true; Run = { param($n)
@@ -1930,21 +2119,14 @@ $script:Views = [ordered]@{
                     @{ Key = 'FS'; Label = 'File system'; Options = @('ReFS', 'NTFS'); Default = 'ReFS' })
                 New-Volume -StoragePoolFriendlyName $n @StorageSession -FriendlyName $p.Name -FileSystem ('CSVFS_' + $p.FS) -Size ([uint64]([double]$p.Size * [math]::Pow(2, @{ MB = 20; GB = 30; TB = 40; PB = 50; EB = 60 }[$p.Unit]))) -ResiliencySettingName $p.Res -ProvisioningType $p.Prov | Out-Null
             } }
-            @{ Text = 'Pool: Add physical disk...'; Scope = 'Pool'; Sel = $true; Run = { param($n)
-                $ids = @(Get-PhysicalDisk -CanPool $true @StorageSession | ForEach-Object { $_.DeviceId })
-                if (-not $ids) { throw 'No physical disks are available to add (CanPool = False).' }
-                $p = Read-Input 'Add physical disk' @(@{ Key = 'Id'; Label = 'DeviceId (see Physical Disks)'; Options = $ids })
-                $disks = @(Get-PhysicalDisk -CanPool $true @StorageSession | Where-Object { $_.DeviceId -eq $p.Id })
-                Add-PhysicalDisk -StoragePoolFriendlyName $n -PhysicalDisks $disks @StorageSession
-            } }
-            @{ Text = 'Pool: Optimize'; Scope = 'Pool'; Sel = $true; Run = { param($n) Optimize-StoragePool -FriendlyName $n @StorageSession | Out-Null } }
+            @{ Text = 'Pool: Optimize'; Scope = 'Pool'; Sel = $true; Enabled = { $pl = Get-SelName 'Pool'; -not ($pl -and $script:NodeJobs.ContainsKey($pl)) }; Run = { param($n) Start-PoolOptimize $n } }
             @{ Text = 'Pool: Set read-only...'; Scope = 'Pool'; Sel = $true; Run = { param($n)
                 $p = Read-Input 'Read-only' @(@{ Key = 'RO'; Label = 'Read-only'; Options = @('False', 'True') })
                 Set-StoragePool -FriendlyName $n -IsReadOnly ($p.RO -eq 'True') @StorageSession
             } }
             @{ Text = 'Pool: Properties'; Scope = 'Pool'; Sel = $true; Run = { param($n) Show-Table "Pool $n" (Get-Props (Get-StoragePool -FriendlyName $n @StorageSession)) } }
             @{ Text = 'Pool: Delete...'; Scope = 'Pool'; Sel = $true; Run = { param($n)
-                Confirm-Yes "Delete storage pool '$n'? All virtual disks in it must already be removed."
+                Confirm-Destructive "Delete storage pool '$n'? All virtual disks in it must already be removed."
                 Remove-StoragePool -FriendlyName $n -Confirm:$false @StorageSession
             } }
             @{ Text = 'VD: Repair'; Scope = 'VD'; Sel = $true; Run = { param($n) Repair-VirtualDisk -FriendlyName $n @StorageSession | Out-Null } }
@@ -1956,23 +2138,34 @@ $script:Views = [ordered]@{
             @{ Text = 'VD: Remove...'; Scope = 'VD'; Sel = $true; Run = { param($n)
                 $users = @(Get-VdUsers $n)
                 if ($users) { Show-Msg ("Cannot remove virtual disk '$n' because it is used by:`n`n" + ($users -join "`n")) 'Warning'; throw 'CANCELLED' }
-                Confirm-Yes "Remove virtual disk '$n'? Data on it will be lost."
+                Confirm-Destructive "Remove virtual disk '$n'? Data on it will be lost."
                 Remove-VirtualDisk -FriendlyName $n -Confirm:$false @StorageSession
                 foreach ($v in 'Cluster Shared Volumes', 'Resources') { $script:ViewLoaded.Remove($v); $script:LoadQueue.Enqueue($v) }
                 Pump-LoadQueue
             } }
             @{ Text = 'PD: Set usage...'; Scope = 'PD'; Sel = $true; Run = { param($n)
-                $p = Read-Input 'Disk usage' @(@{ Key = 'U'; Label = 'Usage'; Options = @('Auto-Select', 'Manual-Select', 'Hot Spare', 'Retired', 'Journal') })
+                $p = Read-Input 'Disk usage' @(@{ Key = 'U'; Label = 'Usage'; Options = @('AutoSelect', 'ManualSelect', 'HotSpare', 'Retired', 'Journal') })
                 Get-PhysicalDisk -DeviceNumber $n @StorageSession | Set-PhysicalDisk -Usage $p.U
             } }
-            @{ Text = 'PD: Remove from pool...'; Scope = 'PD'; Sel = $true; Run = { param($n)
+            @{ Text = 'PD: Remove from pool...'; Scope = 'PD'; Sel = $true; Enabled = { $r = $script:PDGrid.CurrentRow; [bool]($r -and "$($r.Cells['CanPool'].Value)" -ne 'True') }; Run = { param($n)
                 $pl = Get-SelName 'Pool'
-                Confirm-Yes "Remove physical disk $n from pool '$pl'? Data may need to be rebuilt."
-                Remove-PhysicalDisk -StoragePoolFriendlyName $pl -PhysicalDisks (Get-PhysicalDisk -DeviceNumber $n @StorageSession) -Confirm:$false @StorageSession
+                $pd = Get-PhysicalDisk -DeviceNumber $n @StorageSession
+                if ("$($pd.Usage)" -ne 'Retired') { Show-Msg "Physical disk $n usage is '$($pd.Usage)'. Set usage to Retired first, then remove it from pool '$pl'." 'Warning'; throw 'CANCELLED' }
+                Confirm-Destructive "Remove physical disk $n from pool '$pl'? Data may need to be rebuilt."
+                Remove-PhysicalDisk -StoragePoolFriendlyName $pl -PhysicalDisks $pd -Confirm:$false @StorageSession
+                Load-View
             } }
-            @{ Text = 'PD: Reset...'; Scope = 'PD'; Sel = $true; Run = { param($n)
-                Confirm-Yes "Reset physical disk $n? All data on it will be erased."
+            @{ Text = 'PD: Add to pool...'; Scope = 'PD'; Sel = $true; Enabled = { $r = $script:PDGrid.CurrentRow; [bool]($r -and "$($r.Cells['CanPool'].Value)" -eq 'True') }; Run = { param($n)
+                $pl = Get-SelName 'Pool'
+                if (-not $pl) { Show-Msg 'Select a storage pool in the Storage Pools list first.' 'Warning'; throw 'CANCELLED' }
+                $p = Read-Input 'Add physical disk' @(@{ Key = 'U'; Label = 'Usage'; Options = @('AutoSelect', 'ManualSelect', 'HotSpare', 'Retired', 'Journal') })
+                Add-PhysicalDisk -StoragePoolFriendlyName $pl -PhysicalDisks (Get-PhysicalDisk -DeviceNumber $n @StorageSession) -Usage $p.U @StorageSession
+                Load-View
+            } }
+            @{ Text = 'PD: Reset...'; Scope = 'PD'; Sel = $true; Enabled = { $r = $script:PDGrid.CurrentRow; [bool]($r -and "$($r.Cells['CanPool'].Value)" -eq 'True') }; Run = { param($n)
+                Confirm-Destructive "Reset physical disk $n? All data on it will be erased."
                 Get-PhysicalDisk -DeviceNumber $n @StorageSession | Reset-PhysicalDisk
+                Load-View
             } }
             @{ Text = 'PD: Properties'; Scope = 'PD'; Sel = $true; Run = { param($n) Show-Table "Physical disk $n" (Get-Props (Get-PhysicalDisk -DeviceNumber $n @StorageSession)) } }
         )
@@ -2044,13 +2237,14 @@ $script:NetDetailCollapsed = @{}; $script:NetDetailKey = $null; $script:NetDetai
 $script:NetDetailTree.Add_BeforeSelect({ param($s, $e) $e.Cancel = $true })
 $script:NetDetailTree.Add_AfterCollapse({ param($s, $e) $script:NetDetailCollapsed[[string]$e.Node.Tag] = $true })
 $script:NetDetailTree.Add_AfterExpand({ param($s, $e) [void]$script:NetDetailCollapsed.Remove([string]$e.Node.Tag) })
-$script:ViewGrids['Networks'].Add_SelectionChanged({ Update-NetDetail })
+$script:ViewGrids['Networks'].Add_SelectionChanged({ Update-NetDetail; Update-ActionStates })
 $script:ViewGrids['Events'].Add_SelectionChanged({ Update-EventDetail })
 $script:PoolGrid = New-Grid
 $script:SumGrid = New-Grid
 $script:VDGrid = New-Grid
 $script:PDGrid = New-Grid
-$script:PoolGrid.Add_SelectionChanged({ Load-PoolDetails })
+$script:PoolGrid.Add_SelectionChanged({ $pn = Get-SelName 'Pool'; if ($pn -ne $script:PoolLoadedName) { $script:PoolLoadedName = $pn; Load-PoolDetails } })
+$script:PDGrid.Add_SelectionChanged({ Update-ActionStates })
 function Write-TickError($e) {
     if (-not $script:DebugMode) { throw $e }
     Write-Log "Background update failed: $($e.Exception.Message) (line $($e.InvocationInfo.ScriptLineNumber): $($e.InvocationInfo.Line.Trim()))"
@@ -2067,6 +2261,7 @@ $script:JobTimer.Add_Tick({
     } catch { Write-TickError $_ }
 })
 foreach ($g in @($script:PoolGrid, $script:SumGrid, $script:VDGrid, $script:PDGrid)) { $g.AutoSizeColumnsMode = 'AllCells' }
+$script:PoolGrid.AutoSizeColumnsMode = 'None'
 
 $script:Tabs = [Windows.Forms.TabControl]@{ Dock = 'Fill' }
 foreach ($pg in @(@('Summary', $script:SumGrid), @('Virtual Disks', $script:VDGrid), @('Physical Disks', $script:PDGrid))) {
@@ -2094,6 +2289,8 @@ $script:AutoTimer.Add_Tick({ try { $script:NetDetailForce = $true; Load-View } c
 $script:RolesMigrating = $false
 $script:RolePollTimer = [Windows.Forms.Timer]@{ Interval = 10000 }
 $script:RolePollTimer.Add_Tick({ try { Update-RolePoll } catch { Write-TickError $_ } })
+$script:OptimizeTimer = [Windows.Forms.Timer]@{ Interval = 10000 }
+$script:OptimizeTimer.Add_Tick({ try { Update-OptimizeStatus } catch { Write-TickError $_ } })
 $tree.Add_AfterSelect({ param($s, $e) Set-View $e.Node.Text })
 $script:Form.Add_Shown({
     Set-View $tree.Nodes[0].Text; $tree.SelectedNode = $tree.Nodes[0]
