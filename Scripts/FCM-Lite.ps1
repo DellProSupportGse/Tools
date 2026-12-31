@@ -14,7 +14,7 @@ function Invoke-FCM-Lite {
 [CmdletBinding()]
 param([string]$ClusterName)
 $ErrorActionPreference = 'Stop'
-$ver = '0.204'
+$ver = '0.207'
 $script:DebugMode = [bool]$PSBoundParameters['Debug']
 
 $script:FcmLogFn = @'
@@ -23,7 +23,7 @@ function global:Write-FcmLog($Text) {
         $dir = 'C:\ProgramData\Dell'
         if (-not (Test-Path $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
         $now = Get-Date
-        Add-Content -Path (Join-Path $dir ("FCM-Lite-{0:yyyyMMdd}.txt" -f $now)) -Value ("[{0:HH:mm:ss}] {1}" -f $now, $Text)
+        Add-Content -Path (Join-Path $dir ("FCM-Lite-{0:yyyyMMdd}.txt" -f $now)) -Value ("[{0:HH:mm:ss}] [{1}\{2}] {3}" -f $now, $env:USERDOMAIN, $env:USERNAME, $Text)
     } catch { }
 }
 function global:Format-FcmArgs([object[]]$Values) {
@@ -399,7 +399,8 @@ function Load-PoolDetails {
     } catch { Write-Log "Pool details failed: $($_.Exception.Message)" }
 }
 
-function Invoke-Action($Title, $Action, $Arg) {
+function Invoke-Action($Title, $Action, $Arg, $Label) {
+    if ($Label) { $Title = "$Title $Label" }
     if ($script:CurView -eq 'Networks') { $script:NetDetailForce = $true }
     try {
         Write-Log "$Title ..."
@@ -423,13 +424,13 @@ function Invoke-ViewAction($a) {
     if ($a.Multi) {
         $names = @(Get-SelNames)
         if (-not $names) { Show-Msg 'Select an item in the grid first.' 'Warning'; return }
-        Invoke-Action $a.Text $a.Run $names
+        Invoke-Action $a.Text $a.Run $names ($names -join ', ')
         return
     }
     $n = Get-SelName $a.Scope
     if ($a.Sel -and -not $n) { Show-Msg 'Select an item in the grid first.' 'Warning'; return }
     if ($a.Sel -and $script:CurView -eq 'Roles' -and @(Get-SelNames).Count -gt 1) { Show-Msg 'Select one role for this action.' 'Warning'; return }
-    Invoke-Action $a.Text $a.Run $n
+    Invoke-Action $a.Text $a.Run $n $(if ($a.Scope -eq 'PD') { "DeviceId $n" } else { $n })
 }
 
 function Start-NodeJob($Node, $Kind, $State, $Command) {
@@ -464,9 +465,14 @@ function Start-Resume($Node, $Failback) {
     Write-Log "Resume... : starting resume of $Node (failback: $Failback)"
 }
 
+function Test-OptimizeAligned {
+    [bool]($script:AutoRefresh -and $script:CurView -eq 'Storage Pools' -and @($script:NodeJobs.Values | Where-Object { $_.Kind -eq 'Optimize' }).Count)
+}
+
 function Update-OptimizeStatus {
     $pools = @($script:NodeJobs.Keys | Where-Object { $script:NodeJobs[$_].Kind -eq 'Optimize' })
-    if (-not $pools -or $script:CurView -ne 'Storage Pools') { $script:OptimizeTimer.Stop(); return }
+    if (-not $pools) { $script:OptimizeTimer.Stop(); return }
+    if ($script:CurView -ne 'Storage Pools') { return }
     if ($script:OptStatusJob -and $script:OptStatusJob.State -in 'Running', 'NotStarted') { return }
     $harvest = [bool]$script:OptStatusJob
     $jobs = @()
@@ -492,6 +498,7 @@ function Start-PoolOptimize($Pool) {
     $script:ActionAsync = $true
     Write-Log "Pool: Optimize : started on $Pool"
     $script:JobTimer.Start()
+    $script:OptTicks = 0
     $script:OptimizeTimer.Start()
     Load-View
 }
@@ -2285,12 +2292,12 @@ $script:HasStoragePools = [bool](Get-StoragePool -IsPrimordial $false @StorageSe
 foreach ($k in $script:Views.Keys) { if ($script:HasStoragePools -or $k -notin 'Storage Pools', 'Storage Jobs') { [void]$tree.Nodes.Add($k) } }
 $script:AutoRefresh = $false
 $script:AutoTimer = [Windows.Forms.Timer]@{ Interval = 30000 }
-$script:AutoTimer.Add_Tick({ try { $script:NetDetailForce = $true; Load-View } catch { Write-TickError $_ } })
+$script:AutoTimer.Add_Tick({ try { if (-not (Test-OptimizeAligned)) { $script:NetDetailForce = $true; Load-View } } catch { Write-TickError $_ } })
 $script:RolesMigrating = $false
 $script:RolePollTimer = [Windows.Forms.Timer]@{ Interval = 10000 }
 $script:RolePollTimer.Add_Tick({ try { Update-RolePoll } catch { Write-TickError $_ } })
 $script:OptimizeTimer = [Windows.Forms.Timer]@{ Interval = 10000 }
-$script:OptimizeTimer.Add_Tick({ try { Update-OptimizeStatus } catch { Write-TickError $_ } })
+$script:OptimizeTimer.Add_Tick({ try { Update-OptimizeStatus; if (Test-OptimizeAligned) { $script:OptTicks++; if ($script:OptTicks % 3 -eq 0) { $script:NetDetailForce = $true; Load-View } } } catch { Write-TickError $_ } })
 $tree.Add_AfterSelect({ param($s, $e) Set-View $e.Node.Text })
 $script:Form.Add_Shown({
     Set-View $tree.Nodes[0].Text; $tree.SelectedNode = $tree.Nodes[0]
